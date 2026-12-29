@@ -1,0 +1,240 @@
+# Pure-Emela GPU kernel/shader identifiers, exact IEEE-754 quarter-integer encoder,
+# shared 1024-byte compute buffer initializers, and bit-exact CPU reference oracles.
+
+import Cabi.Asm.{bytes_of, u32, u32s_le}
+import Std.Bytes.{Bytes}
+
+pub enum KernelId {
+  SaxpyF32
+  Matmul8x8F32
+  ReduceSumU32
+  PrefixScanU32
+  Conv2dSobelU32
+  BitonicSortU32
+} derive Eq, Show
+
+pub enum ShaderId {
+  Mandelbrot
+  RaymarchSdf
+  VoronoiPlasma
+  JuliaOrbit
+} derive Eq, Show
+
+pub fn all_kernels() -> List[KernelId] {
+  [SaxpyF32, Matmul8x8F32, ReduceSumU32, PrefixScanU32, Conv2dSobelU32, BitonicSortU32]
+}
+
+pub fn all_shaders() -> List[ShaderId] {
+  [Mandelbrot, RaymarchSdf, VoronoiPlasma, JuliaOrbit]
+}
+
+pub fn kernel_name(k: KernelId) -> String {
+  k match {
+    SaxpyF32       -> "saxpy_f32"
+    Matmul8x8F32   -> "matmul_8x8_f32"
+    ReduceSumU32   -> "reduce_sum_u32"
+    PrefixScanU32  -> "prefix_scan_u32"
+    Conv2dSobelU32 -> "conv2d_sobel_u32"
+    BitonicSortU32 -> "bitonic_sort_u32"
+  }
+}
+
+pub fn parse_kernel(name: String) -> Option[KernelId] {
+  name match {
+    "saxpy_f32"        -> Some(SaxpyF32)
+    "matmul_8x8_f32"   -> Some(Matmul8x8F32)
+    "reduce_sum_u32"   -> Some(ReduceSumU32)
+    "prefix_scan_u32"  -> Some(PrefixScanU32)
+    "conv2d_sobel_u32" -> Some(Conv2dSobelU32)
+    "bitonic_sort_u32" -> Some(BitonicSortU32)
+    _                  -> None
+  }
+}
+
+pub fn shader_name(s: ShaderId) -> String {
+  s match {
+    Mandelbrot    -> "mandelbrot"
+    RaymarchSdf   -> "raymarch_sdf"
+    VoronoiPlasma -> "voronoi_plasma"
+    JuliaOrbit    -> "julia_orbit"
+  }
+}
+
+pub fn parse_shader(name: String) -> Option[ShaderId] {
+  name match {
+    "mandelbrot"     -> Some(Mandelbrot)
+    "raymarch_sdf"   -> Some(RaymarchSdf)
+    "voronoi_plasma" -> Some(VoronoiPlasma)
+    "julia_orbit"    -> Some(JuliaOrbit)
+    _                -> None
+  }
+}
+
+fn find_msb(n: Int, bit: Int) -> Int {
+  if bit <= 0 {
+    0
+  } else if Int.shift_right_unsigned(n, bit) != 0 {
+    bit
+  } else {
+    find_msb(n, bit - 1)
+  }
+}
+
+## Exact IEEE-754 binary32 encoding for `q / 4.0` (exact quarter-integers, zero rounding error).
+pub fn f32_bits_from_quarter(q: Int) -> Int {
+  if q == 0 {
+    0
+  } else {
+    neg = q < 0
+    mag = if neg { 0 - q } else { q }
+    msb = find_msb(mag, 30)
+    exp = 125 + msb
+    lead = Int.shift_left(1, msb)
+    rem = mag - lead
+    frac = if msb <= 23 {
+      Int.shift_left(rem, 23 - msb)
+    } else {
+      Int.shift_right_unsigned(rem, msb - 23)
+    }
+    hi_sign = if neg { 0x8000 } else { 0 }
+    hi = Int.bit_or(hi_sign, Int.bit_or(Int.shift_left(exp, 7), Int.shift_right_unsigned(frac, 16)))
+    lo = Int.bit_and(frac, 0xFFFF)
+    u32(hi, lo)
+  }
+}
+
+fn mat_a_val(r: Int, c: Int) -> Int {
+  ((r * 3 + c) % 7) - 3
+}
+
+fn mat_b_val(r: Int, c: Int) -> Int {
+  ((r + c * 5) % 5) - 2
+}
+
+fn sobel_px(x: Int, y: Int) -> Int {
+  cx = if x < 0 { 0 } else if x > 7 { 7 } else { x }
+  cy = if y < 0 { 0 } else if y > 7 { 7 } else { y }
+  if cx >= 2 && cx <= 5 && cy >= 2 && cy <= 5 { 200 } else { 20 }
+}
+
+fn abs_i(x: Int) -> Int {
+  if x < 0 { 0 - x } else { x }
+}
+
+fn pad_to_256(words: List[Int]) -> List[Int] {
+  len = List.length(words)
+  if len >= 256 {
+    List.take(words, 256)
+  } else {
+    List.flatten([words, List.map(List.range(0, 256 - len), |_| 0)])
+  }
+}
+
+## Returns the 256 initial 32-bit words for the uniform 1024-byte compute buffer.
+pub fn kernel_init_words(k: KernelId) -> List[Int] {
+  k match {
+    SaxpyF32 -> {
+      xs = List.map(List.range(0, 64), |i| f32_bits_from_quarter((i + 1) * 2))
+      ys = List.map(List.range(0, 64), |i| f32_bits_from_quarter(64 - i))
+      pad_to_256(List.flatten([xs, ys]))
+    }
+    Matmul8x8F32 -> {
+      a = List.map(List.range(0, 64), |i| f32_bits_from_quarter(mat_a_val(i / 8, i % 8) * 4))
+      b = List.map(List.range(0, 64), |i| f32_bits_from_quarter(mat_b_val(i / 8, i % 8) * 4))
+      pad_to_256(List.flatten([a, b]))
+    }
+    ReduceSumU32   -> pad_to_256(List.map(List.range(0, 64), |i| (i + 1) * (i + 1)))
+    PrefixScanU32  -> pad_to_256(List.map(List.range(0, 64), |i| (i % 7) + 1))
+    Conv2dSobelU32 -> pad_to_256(List.map(List.range(0, 64), |i| sobel_px(i % 8, i / 8)))
+    BitonicSortU32 -> pad_to_256(List.map(List.range(0, 64), |i| ((i * 37 + 13) % 64) * 100 + i))
+  }
+}
+
+pub fn kernel_init_bytes(k: KernelId) -> Bytes {
+  u32s_le(kernel_init_words(k))
+}
+
+fn reduce_step(xs: List[Int], stride: Int) -> List[Int] {
+  List.map(List.range(0, stride), |i| {
+    a = List.get(xs, i) |> Option.or(0)
+    b = List.get(xs, i + stride) |> Option.or(0)
+    a + b
+  })
+}
+
+fn scan_go(xs: List[Int], acc: Int, out: List[Int]) -> List[Int] {
+  xs match {
+    [] -> List.reverse(out)
+    [x, ..rest] -> {
+      next = acc + x
+      scan_go(rest, next, [next, ..out])
+    }
+  }
+}
+
+fn insert_sorted(x: Int, ys: List[Int]) -> List[Int] {
+  ys match {
+    []          -> [x]
+    [y, ..rest] -> if x <= y { [x, y, ..rest] } else { [y, ..insert_sorted(x, rest)] }
+  }
+}
+
+fn sort_asc(xs: List[Int]) -> List[Int] {
+  List.fold(xs, [], |acc, x| insert_sorted(x, acc))
+}
+
+## Expected output words starting at buffer word index 128 (`buf[128..]`).
+pub fn kernel_expected_words(k: KernelId) -> List[Int] {
+  k match {
+    SaxpyF32       -> List.map(List.range(0, 64), |i| f32_bits_from_quarter(4 * i + 69))
+    Matmul8x8F32 -> List.map(List.range(0, 64), |idx| {
+      r = idx / 8
+      c = idx % 8
+      dot = List.fold(List.range(0, 8), 0, |acc, m| acc + mat_a_val(r, m) * mat_b_val(m, c))
+      f32_bits_from_quarter(dot * 4)
+    })
+    ReduceSumU32 -> {
+      s0 = List.map(List.range(0, 64), |i| (i + 1) * (i + 1))
+      s1 = reduce_step(s0, 32)
+      s2 = reduce_step(s1, 16)
+      s3 = reduce_step(s2, 8)
+      s4 = reduce_step(s3, 4)
+      s5 = reduce_step(s4, 2)
+      s6 = reduce_step(s5, 1)
+      v = |xs| List.get(xs, 0) |> Option.or(0)
+      [v(s6), v(s1), v(s2), v(s3), v(s4), v(s5), v(s6)]
+    }
+    PrefixScanU32  -> scan_go(List.map(List.range(0, 64), |i| (i % 7) + 1), 0, [])
+    Conv2dSobelU32 -> List.map(List.range(0, 64), |idx| {
+      x = idx % 8
+      y = idx / 8
+      p00 = sobel_px(x - 1, y - 1)
+      p01 = sobel_px(x, y - 1)
+      p02 = sobel_px(x + 1, y - 1)
+      p10 = sobel_px(x - 1, y)
+      p12 = sobel_px(x + 1, y)
+      p20 = sobel_px(x - 1, y + 1)
+      p21 = sobel_px(x, y + 1)
+      p22 = sobel_px(x + 1, y + 1)
+      gx = (0 - p00) + p02 - 2 * p10 + 2 * p12 - p20 + p22
+      gy = (0 - p00) - 2 * p01 - p02 + p20 + 2 * p21 + p22
+      abs_i(gx) + abs_i(gy)
+    })
+    BitonicSortU32 -> sort_asc(List.map(List.range(0, 64), |i| ((i * 37 + 13) % 64) * 100 + i))
+  }
+}
+
+pub fn kernel_output_count(k: KernelId) -> Int {
+  List.length(kernel_expected_words(k))
+}
+
+pub fn u32_word_bytes(w: Int) -> Bytes {
+  bytes_of(
+    [
+      Int.bit_and(w, 255),
+      Int.bit_and(Int.shift_right_unsigned(w, 8), 255),
+      Int.bit_and(Int.shift_right_unsigned(w, 16), 255),
+      Int.shift_right_unsigned(w, 24),
+    ],
+  )
+}

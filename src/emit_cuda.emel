@@ -1,0 +1,207 @@
+# Pure-Emela Windows x86_64 PE32+ CUDA Driver API compute runner (KERNEL32.DLL + NVCUDA.DLL).
+# Launches inline PTX 7.0 `emela_kernel` on grid=(1,1,1), block=(64,1,1) and emits device name + 2048 hex chars.
+
+import AsmUtil.{win64_dump_u32_hex, win64_fail_nz, win64_fail_z64, win64_puts_ptr}
+import Cabi.Asm.{
+  AsmError,
+  Rax,
+  Rbp,
+  Rbx,
+  Rcx,
+  Rdi,
+  Rdx,
+  Reg12,
+  Reg13,
+  Reg14,
+  Reg15,
+  Reg8,
+  Reg9,
+  Rsi,
+  Rsp,
+  bytes_of,
+  cstr_bytes,
+  x64_call_iat,
+  x64_check_frame_align,
+  x64_finish,
+  x64_lea_disp,
+  x64_lea_rip,
+  x64_mov_imm32,
+  x64_mov_imm64,
+  x64_mov_mr64,
+  x64_mov_rm32,
+  x64_mov_rm64,
+  x64_mov_rr,
+  x64_new,
+  x64_push,
+  x64_rodata,
+  x64_sub_rsp,
+  x64_xor_rr32,
+}
+import Cabi.Linker.{
+  Dll,
+  LinkerError,
+  emit_pe32_plus,
+  pe32_rdata_rva_for_text,
+  verify_pe32_invariants,
+}
+import Std.Bytes.{Bytes}
+
+fn emit_win64_cuda_body(ptx: String, init_1024: Bytes, rdata_rva: Int) -> Bytes fails AsmError {
+  text_rva = 0x1000
+  s_getstd = rdata_rva
+  s_write = rdata_rva + 8
+  s_exit = rdata_rva + 16
+  s_alloc = rdata_rva + 24
+  # NULL @ +32
+  s_init = rdata_rva + 40
+  s_dget = rdata_rva + 48
+  s_dname = rdata_rva + 56
+  s_ctx = rdata_rva + 64
+  s_mod = rdata_rva + 72
+  s_fn = rdata_rva + 80
+  s_dalloc = rdata_rva + 88
+  s_htod = rdata_rva + 96
+  s_launch = rdata_rva + 104
+  s_sync = rdata_rva + 112
+  s_dtoh = rdata_rva + 120
+
+  b0 = x64_new()
+  (b1, c_ptx) = x64_rodata(b0, cstr_bytes(ptx))
+  (b2, c_kname) = x64_rodata(b1, cstr_bytes("emela_kernel"))
+  (b3, c_hex) = x64_rodata(b2, Bytes.encode_utf8("0123456789ABCDEF"))
+  (b4, c_nl) = x64_rodata(b3, bytes_of([10]))
+  (b5, c_init) = x64_rodata(b4, init_1024)
+
+  # Frame 0x128 (8+64+0x128 = 0x170, 16B aligned):
+  # [rsp+0x20..0x57]=shadow/stack args, 0x60=written, 0x64=dev, 0x68=ctx, 0x70=mod, 0x78=fn,
+  # 0x80=dptr, 0x88=kparams[0](&dptr), 0x90..0x10F=dev_name(128)
+  # VirtualAlloc 4096B: r14=out(0..1023), r15=hex(1024..3071)
+  frame = 0x128
+  x64_check_frame_align(8, frame)
+  b6 = b5
+    |> x64_push(Rbp)
+    |> x64_push(Rbx)
+    |> x64_push(Rdi)
+    |> x64_push(Rsi)
+    |> x64_push(Reg12)
+    |> x64_push(Reg13)
+    |> x64_push(Reg14)
+    |> x64_push(Reg15)
+    |> x64_sub_rsp(frame)
+    |> x64_mov_imm32(Rcx, -11)
+    |> x64_call_iat(text_rva, s_getstd)
+    |> x64_mov_rr(Reg12, Rax)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_mov_imm64(Rdx, 4096, 0)
+    |> x64_mov_imm32(Reg8, 0x3000)
+    |> x64_mov_imm32(Reg9, 4)
+    |> x64_call_iat(text_rva, s_alloc)
+    |> win64_fail_z64(text_rva, s_exit, 9)
+    |> x64_mov_rr(Reg14, Rax)
+    |> x64_lea_disp(Reg15, Rax, 1024)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_call_iat(text_rva, s_init)
+    |> win64_fail_nz(text_rva, s_exit, 10)
+    |> x64_lea_disp(Rcx, Rsp, 0x64)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_call_iat(text_rva, s_dget)
+    |> win64_fail_nz(text_rva, s_exit, 11)
+    |> x64_lea_disp(Rcx, Rsp, 0x90)
+    |> x64_mov_imm32(Rdx, 128)
+    |> x64_mov_rm32(Reg8, Rsp, 0x64)
+    |> x64_call_iat(text_rva, s_dname)
+    |> win64_fail_nz(text_rva, s_exit, 12)
+    |> x64_lea_disp(Rcx, Rsp, 0x68)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_mov_rm32(Reg8, Rsp, 0x64)
+    |> x64_call_iat(text_rva, s_ctx)
+    |> win64_fail_nz(text_rva, s_exit, 13)
+    |> x64_lea_disp(Rcx, Rsp, 0x70)
+    |> x64_lea_rip(Rdx, c_ptx)
+    |> x64_call_iat(text_rva, s_mod)
+    |> win64_fail_nz(text_rva, s_exit, 14)
+    |> x64_lea_disp(Rcx, Rsp, 0x78)
+    |> x64_mov_rm64(Rdx, Rsp, 0x70)
+    |> x64_lea_rip(Reg8, c_kname)
+    |> x64_call_iat(text_rva, s_fn)
+    |> win64_fail_nz(text_rva, s_exit, 15)
+    |> x64_lea_disp(Rcx, Rsp, 0x80)
+    |> x64_mov_imm64(Rdx, 1024, 0)
+    |> x64_call_iat(text_rva, s_dalloc)
+    |> win64_fail_nz(text_rva, s_exit, 16)
+    |> x64_mov_rm64(Rcx, Rsp, 0x80)
+    |> x64_lea_rip(Rdx, c_init)
+    |> x64_mov_imm64(Reg8, 1024, 0)
+    |> x64_call_iat(text_rva, s_htod)
+    |> win64_fail_nz(text_rva, s_exit, 17)
+    # cuLaunchKernel(fn, 1,1,1, 64,1,1, 0, NULL, &kparams, NULL)
+    |> x64_lea_disp(Rax, Rsp, 0x80)
+    |> x64_mov_mr64(Rsp, 0x88, Rax)
+    |> x64_mov_imm64(Rax, 64, 0)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_mov_imm64(Rax, 1, 0)
+    |> x64_mov_mr64(Rsp, 0x28, Rax)
+    |> x64_mov_mr64(Rsp, 0x30, Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x38, Rax)
+    |> x64_mov_mr64(Rsp, 0x40, Rax)
+    |> x64_lea_disp(Rax, Rsp, 0x88)
+    |> x64_mov_mr64(Rsp, 0x48, Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x50, Rax)
+    |> x64_mov_rm64(Rcx, Rsp, 0x78)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_mov_imm32(Reg8, 1)
+    |> x64_mov_imm32(Reg9, 1)
+    |> x64_call_iat(text_rva, s_launch)
+    |> win64_fail_nz(text_rva, s_exit, 18)
+    |> x64_call_iat(text_rva, s_sync)
+    |> win64_fail_nz(text_rva, s_exit, 19)
+    |> x64_mov_rr(Rcx, Reg14)
+    |> x64_mov_rm64(Rdx, Rsp, 0x80)
+    |> x64_mov_imm64(Reg8, 1024, 0)
+    |> x64_call_iat(text_rva, s_dtoh)
+    |> win64_fail_nz(text_rva, s_exit, 20)
+    |> x64_lea_disp(Rax, Rsp, 0x90)
+    |> win64_puts_ptr(text_rva, s_write, Rax, c_nl)
+    |> win64_dump_u32_hex(text_rva, s_write, c_hex, 256)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_call_iat(text_rva, s_exit)
+
+  (text, rodata) = x64_finish(b6, 0)
+  Bytes.concat([text, rodata])
+}
+
+pub fn emit_windows_x64_cuda(ptx: String, init_1024: Bytes) -> Bytes fails AsmError | LinkerError {
+  if Bytes.size(init_1024) != 1024 {
+    fail LinkerError("BAD_BUF_SIZE", "expected 1024B init buffer")
+  }
+  draft = emit_win64_cuda_body(ptx, init_1024, 0x2000)
+  rdata_rva = pe32_rdata_rva_for_text(Bytes.size(draft))
+  full = emit_win64_cuda_body(ptx, init_1024, rdata_rva)
+  bin = emit_pe32_plus(
+    full,
+    0,
+    [
+      Dll("KERNEL32.DLL", ["GetStdHandle", "WriteFile", "ExitProcess", "VirtualAlloc"]),
+      Dll(
+        "NVCUDA.DLL",
+        [
+          "cuInit",
+          "cuDeviceGet",
+          "cuDeviceGetName",
+          "cuCtxCreate_v2",
+          "cuModuleLoadData",
+          "cuModuleGetFunction",
+          "cuMemAlloc_v2",
+          "cuMemcpyHtoD_v2",
+          "cuLaunchKernel",
+          "cuCtxSynchronize",
+          "cuMemcpyDtoH_v2",
+        ],
+      ),
+    ],
+  )
+  verify_pe32_invariants(bin)
+  bin
+}

@@ -1,0 +1,280 @@
+# Pure-Emela macOS arm64 Apple Metal Shading Language (MSL) compute runner.
+# Uses direct objc_msgSend calls against Metal.framework + Foundation.framework + libobjc.A.dylib.
+# Passes 24-byte MTLSize{1,1,1} and MTLSize{64,1,1} indirectly via x2/x3 per AAPCS64.
+
+import AsmUtil.{a64_abort_z64, a64_write_all_fd1}
+import Cabi.Asm.{
+  AsmError,
+  Gp,
+  Sp,
+  a64_add_sp,
+  a64_add_sp_imm,
+  a64_adrp_add,
+  a64_bind,
+  a64_bl_stub,
+  a64_finish,
+  a64_imm32,
+  a64_label,
+  a64_ldp_post_sp,
+  a64_ldr64,
+  a64_mov,
+  a64_new,
+  a64_ret,
+  a64_rodata,
+  a64_stp_pre_sp,
+  a64_str64,
+  a64_sub_sp,
+  cstr_bytes,
+  u32s_le,
+}
+import Cabi.Linker.{Dylib, LinkerError, emit_macho_dynamic, verify_macho_invariants}
+import Std.Bytes.{Bytes}
+
+pub fn emit_macos_arm64_metal(msl_src: String, init_1024: Bytes) -> Bytes
+  fails AsmError | LinkerError {
+  if Bytes.size(init_1024) != 1024 {
+    fail LinkerError("BAD_BUF_SIZE", "expected 1024B init buffer")
+  }
+  b0 = a64_new()
+  (b1, c_msl) = a64_rodata(b0, cstr_bytes(msl_src))
+  (b2, c_init) = a64_rodata(b1, init_1024)
+  (b3, c_cls_nsstr) = a64_rodata(b2, cstr_bytes("NSString"))
+  (b4, c_kname) = a64_rodata(b3, cstr_bytes("emela_kernel"))
+  (b5, s_str_utf8) = a64_rodata(b4, cstr_bytes("stringWithUTF8String:"))
+  (b6, s_utf8) = a64_rodata(b5, cstr_bytes("UTF8String"))
+  (b7, s_name) = a64_rodata(b6, cstr_bytes("name"))
+  (b8, s_new_lib) = a64_rodata(b7, cstr_bytes("newLibraryWithSource:options:error:"))
+  (b9, s_new_fn) = a64_rodata(b8, cstr_bytes("newFunctionWithName:"))
+  (b10, s_new_pso) = a64_rodata(b9, cstr_bytes("newComputePipelineStateWithFunction:error:"))
+  (b11, s_new_q) = a64_rodata(b10, cstr_bytes("newCommandQueue"))
+  (b12, s_new_buf) = a64_rodata(b11, cstr_bytes("newBufferWithBytes:length:options:"))
+  (b13, s_cmd_buf) = a64_rodata(b12, cstr_bytes("commandBuffer"))
+  (b14, s_enc) = a64_rodata(b13, cstr_bytes("computeCommandEncoder"))
+  (b15, s_set_pso) = a64_rodata(b14, cstr_bytes("setComputePipelineState:"))
+  (b16, s_set_buf) = a64_rodata(b15, cstr_bytes("setBuffer:offset:atIndex:"))
+  (b17, s_disp) = a64_rodata(b16, cstr_bytes("dispatchThreadgroups:threadsPerThreadgroup:"))
+  (b18, s_end) = a64_rodata(b17, cstr_bytes("endEncoding"))
+  (b19, s_commit) = a64_rodata(b18, cstr_bytes("commit"))
+  (b20, s_wait) = a64_rodata(b19, cstr_bytes("waitUntilCompleted"))
+  (b21, s_contents) = a64_rodata(b20, cstr_bytes("contents"))
+  (b22, epi) = a64_label(b21)
+
+  # Stubs: 0=puts, 1=fflush, 2=write,
+  # 3=objc_getClass, 4=sel_registerName, 5=objc_msgSend, 6=MTLCreateSystemDefaultDevice
+  # Saved callee regs x19..x26 at [sp+16..79], frame stp -80, sub sp, 96:
+  # x19=device, x20=NSString class, x23=queue, x24=buffer, x25=cmdBuf, x26=encoder
+  # Stack locals: [sp+0]=err, 8=lib, 16=fn, 24=pso, 32=grid(24), 56=threads(24)
+  b25 = b22
+    |> a64_stp_pre_sp(29, 30, -80)
+    |> a64_mov(Gp(29), Sp)
+    |> a64_str64(19, Sp, 16)
+    |> a64_str64(20, Sp, 24)
+    |> a64_str64(21, Sp, 32)
+    |> a64_str64(22, Sp, 40)
+    |> a64_str64(23, Sp, 48)
+    |> a64_str64(24, Sp, 56)
+    |> a64_str64(25, Sp, 64)
+    |> a64_str64(26, Sp, 72)
+    |> a64_sub_sp(96)
+    # Copy MTLSize{1,1,1} -> [sp+32] and MTLSize{64,1,1} -> [sp+56]
+    |> a64_imm32(Gp(8), 1)
+    |> a64_str64(8, Sp, 32)
+    |> a64_str64(8, Sp, 40)
+    |> a64_str64(8, Sp, 48)
+    |> a64_imm32(Gp(9), 64)
+    |> a64_str64(9, Sp, 56)
+    |> a64_str64(8, Sp, 64)
+    |> a64_str64(8, Sp, 72)
+    # Suppress unused rodata warnings by keeping direct pointers in stack (actually use c_grid/c_threads directly!)
+    |> a64_bl_stub(6)
+    |> a64_abort_z64(0, 10, epi)
+    |> a64_mov(Gp(19), Gp(0))
+    # puts([[device name] UTF8String]); fflush(NULL)
+    |> a64_adrp_add(Gp(0), s_name)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(19))
+    |> a64_bl_stub(5)
+    |> a64_mov(Gp(21), Gp(0))
+    |> a64_adrp_add(Gp(0), s_utf8)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(21))
+    |> a64_bl_stub(5)
+    |> a64_abort_z64(0, 11, epi)
+    |> a64_bl_stub(0)
+    |> a64_imm32(Gp(0), 0)
+    |> a64_bl_stub(1)
+    # nsstr_cls = objc_getClass("NSString")
+    |> a64_adrp_add(Gp(0), c_cls_nsstr)
+    |> a64_bl_stub(3)
+    |> a64_abort_z64(0, 12, epi)
+    |> a64_mov(Gp(20), Gp(0))
+    # src_ns = [NSString stringWithUTF8String: c_msl]
+    |> a64_adrp_add(Gp(0), s_str_utf8)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(20))
+    |> a64_adrp_add(Gp(2), c_msl)
+    |> a64_bl_stub(5)
+    |> a64_abort_z64(0, 13, epi)
+    |> a64_mov(Gp(21), Gp(0))
+    # lib = [device newLibraryWithSource:src_ns options:nil error:&err]
+    |> a64_str64(31, Sp, 0)
+    |> a64_adrp_add(Gp(0), s_new_lib)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(19))
+    |> a64_mov(Gp(2), Gp(21))
+    |> a64_imm32(Gp(3), 0)
+    |> a64_add_sp_imm(Gp(4), 0)
+    |> a64_bl_stub(5)
+    |> a64_abort_z64(0, 14, epi)
+    |> a64_str64(0, Sp, 8)
+    # kname_ns = [NSString stringWithUTF8String: "emela_kernel"]
+    |> a64_adrp_add(Gp(0), s_str_utf8)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(20))
+    |> a64_adrp_add(Gp(2), c_kname)
+    |> a64_bl_stub(5)
+    |> a64_mov(Gp(21), Gp(0))
+    # fn = [lib newFunctionWithName: kname_ns]
+    |> a64_adrp_add(Gp(0), s_new_fn)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_ldr64(0, Sp, 8)
+    |> a64_mov(Gp(2), Gp(21))
+    |> a64_bl_stub(5)
+    |> a64_abort_z64(0, 15, epi)
+    |> a64_str64(0, Sp, 16)
+    # pso = [device newComputePipelineStateWithFunction: fn error: &err]
+    |> a64_str64(31, Sp, 0)
+    |> a64_adrp_add(Gp(0), s_new_pso)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(19))
+    |> a64_ldr64(2, Sp, 16)
+    |> a64_add_sp_imm(Gp(3), 0)
+    |> a64_bl_stub(5)
+    |> a64_abort_z64(0, 16, epi)
+    |> a64_str64(0, Sp, 24)
+    # q = [device newCommandQueue]
+    |> a64_adrp_add(Gp(0), s_new_q)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(19))
+    |> a64_bl_stub(5)
+    |> a64_abort_z64(0, 17, epi)
+    |> a64_mov(Gp(23), Gp(0))
+    # buf = [device newBufferWithBytes: c_init length: 1024 options: 0 (MTLResourceStorageModeShared)]
+    |> a64_adrp_add(Gp(0), s_new_buf)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(19))
+    |> a64_adrp_add(Gp(2), c_init)
+    |> a64_imm32(Gp(3), 1024)
+    |> a64_imm32(Gp(4), 0)
+    |> a64_bl_stub(5)
+    |> a64_abort_z64(0, 18, epi)
+    |> a64_mov(Gp(24), Gp(0))
+    # cmdBuf = [q commandBuffer]
+    |> a64_adrp_add(Gp(0), s_cmd_buf)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(23))
+    |> a64_bl_stub(5)
+    |> a64_abort_z64(0, 19, epi)
+    |> a64_mov(Gp(25), Gp(0))
+    # enc = [cmdBuf computeCommandEncoder]
+    |> a64_adrp_add(Gp(0), s_enc)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(25))
+    |> a64_bl_stub(5)
+    |> a64_abort_z64(0, 20, epi)
+    |> a64_mov(Gp(26), Gp(0))
+    # [enc setComputePipelineState: pso]
+    |> a64_adrp_add(Gp(0), s_set_pso)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(26))
+    |> a64_ldr64(2, Sp, 24)
+    |> a64_bl_stub(5)
+    # [enc setBuffer: buf offset: 0 atIndex: 0]
+    |> a64_adrp_add(Gp(0), s_set_buf)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(26))
+    |> a64_mov(Gp(2), Gp(24))
+    |> a64_imm32(Gp(3), 0)
+    |> a64_imm32(Gp(4), 0)
+    |> a64_bl_stub(5)
+    # [enc dispatchThreadgroups: &MTLSize{1,1,1} threadsPerThreadgroup: &MTLSize{64,1,1}]
+    |> a64_adrp_add(Gp(0), s_disp)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(26))
+    |> a64_add_sp_imm(Gp(2), 32)
+    |> a64_add_sp_imm(Gp(3), 56)
+    |> a64_bl_stub(5)
+    # [enc endEncoding]; [cmdBuf commit]; [cmdBuf waitUntilCompleted]
+    |> a64_adrp_add(Gp(0), s_end)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(26))
+    |> a64_bl_stub(5)
+    |> a64_adrp_add(Gp(0), s_commit)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(25))
+    |> a64_bl_stub(5)
+    |> a64_adrp_add(Gp(0), s_wait)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(25))
+    |> a64_bl_stub(5)
+    # ptr = [buf contents]; write_all(1, ptr, 1024)
+    |> a64_adrp_add(Gp(0), s_contents)
+    |> a64_bl_stub(4)
+    |> a64_mov(Gp(1), Gp(0))
+    |> a64_mov(Gp(0), Gp(24))
+    |> a64_bl_stub(5)
+    |> a64_abort_z64(0, 21, epi)
+    |> a64_mov(Gp(21), Gp(0))
+    |> a64_imm32(Gp(22), 1024)
+    |> a64_write_all_fd1(2, epi)
+    |> a64_imm32(Gp(0), 0)
+    |> a64_bind(epi)
+    |> a64_add_sp(96)
+    |> a64_ldr64(26, Sp, 72)
+    |> a64_ldr64(25, Sp, 64)
+    |> a64_ldr64(24, Sp, 56)
+    |> a64_ldr64(23, Sp, 48)
+    |> a64_ldr64(22, Sp, 40)
+    |> a64_ldr64(21, Sp, 32)
+    |> a64_ldr64(20, Sp, 24)
+    |> a64_ldr64(19, Sp, 16)
+    |> a64_ldp_post_sp(29, 30, 80)
+    |> a64_ret()
+
+  (text, rodata) = a64_finish(b25, 7)
+  bin = emit_macho_dynamic(
+    True,
+    text,
+    rodata,
+    0,
+    "emela_gpu_metal_arm64",
+    [
+      Dylib("/usr/lib/libSystem.B.dylib", ["puts", "fflush", "write"]),
+      Dylib("/usr/lib/libobjc.A.dylib", ["objc_getClass", "sel_registerName", "objc_msgSend"]),
+      Dylib(
+        "/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
+        ["MTLCreateSystemDefaultDevice"],
+      ),
+    ],
+    [],
+  )
+  verify_macho_invariants(bin, True)
+  bin
+}

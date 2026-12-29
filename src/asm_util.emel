@@ -1,0 +1,437 @@
+# Shared AArch64 / x86_64 machine-code helpers built purely on top of Cabi.Asm.
+# Keeps all GPU binary emitters compact, readable, and strictly 16-byte aligned.
+
+import Cabi.Asm.{
+  A64Asm,
+  AsmError,
+  Gp,
+  Rax,
+  Rbp,
+  Rbx,
+  Rcx,
+  Rdi,
+  Rdx,
+  Reg10,
+  Reg11,
+  Reg12,
+  Reg13,
+  Reg14,
+  Reg15,
+  Reg8,
+  Reg9,
+  Rsi,
+  Rsp,
+  Sp,
+  X64Asm,
+  X64Reg,
+  a64_add_sp,
+  a64_b,
+  a64_bind,
+  a64_bl_stub,
+  a64_cbnz64,
+  a64_cbz32,
+  a64_imm32,
+  a64_label,
+  a64_mov,
+  a64_word,
+  bytes_of,
+  little32,
+  u32,
+  x64_add_r32_imm8,
+  x64_add_rr64,
+  x64_add_rsp,
+  x64_and_r32_imm8,
+  x64_bind,
+  x64_call_iat,
+  x64_call_stub,
+  x64_check_frame_align,
+  x64_cmp_r32_imm,
+  x64_je,
+  x64_jl,
+  x64_jmp,
+  x64_jne,
+  x64_label,
+  x64_lea_disp,
+  x64_lea_rip,
+  x64_mov_m8_idx_r,
+  x64_mov_mr64,
+  x64_mov_rm32,
+  x64_mov_rm64,
+  x64_mov_rr,
+  x64_mov_rr32,
+  x64_movzx_r64_m8_idx,
+  x64_pop,
+  x64_push,
+  x64_raw,
+  x64_ret,
+  x64_shl_r64_imm8,
+  x64_shr_r32_imm8,
+  x64_sub_rsp,
+  x64_test_rr32,
+  x64_test_rr64,
+  x64_xor_rr32,
+}
+
+# ---- Extra AArch64 encodings via a64_word ----
+
+## Encodes `add xd, xn, xm` (64-bit).
+pub fn a64_add_rr64(b: A64Asm, rd: Int, rn: Int, rm: Int) -> A64Asm {
+  a64_word(
+    b,
+    Int.bit_or(
+      u32(0x8B00, 0x0000),
+      Int.bit_or(Int.shift_left(rm, 16), Int.bit_or(Int.shift_left(rn, 5), rd)),
+    ),
+  )
+}
+
+## Encodes `sub xd, xn, xm` (64-bit).
+pub fn a64_sub_rr64(b: A64Asm, rd: Int, rn: Int, rm: Int) -> A64Asm {
+  a64_word(
+    b,
+    Int.bit_or(
+      u32(0xCB00, 0x0000),
+      Int.bit_or(Int.shift_left(rm, 16), Int.bit_or(Int.shift_left(rn, 5), rd)),
+    ),
+  )
+}
+
+## Encodes `blr xn`.
+pub fn a64_blr(b: A64Asm, rn: Int) -> A64Asm {
+  a64_word(b, Int.bit_or(u32(0xD63F, 0x0000), Int.shift_left(rn, 5)))
+}
+
+## Encodes `movz xd, imm16, lsl #hw*16` and `movk` helper for 32-bit/64-bit values (via u32).
+pub fn a64_imm64_low32(b: A64Asm, rd: Int, val: Int) -> A64Asm fails AsmError {
+  a64_imm32(b, Gp(rd), val)
+}
+
+pub fn a64_abort_nz(b: A64Asm, rt: Int, code: Int, epi: Int) -> A64Asm fails AsmError {
+  (b1, ok) = a64_label(b)
+  b1 |> a64_cbz32(rt, ok) |> a64_imm32(Gp(0), code) |> a64_b(epi) |> a64_bind(ok)
+}
+
+pub fn a64_abort_z64(b: A64Asm, rt: Int, code: Int, epi: Int) -> A64Asm fails AsmError {
+  (b1, ok) = a64_label(b)
+  b1 |> a64_cbnz64(rt, ok) |> a64_imm32(Gp(0), code) |> a64_b(epi) |> a64_bind(ok)
+}
+
+## Loops calling `write(1, x21, x22)` until `x22 == 0`. Caller sets `x21` = ptr, `x22` = remaining bytes.
+pub fn a64_write_all_fd1(b: A64Asm, write_stub: Int, epi: Int) -> A64Asm fails AsmError {
+  (b1, lp) = a64_label(b)
+  (b2, done) = a64_label(b1)
+  b2
+    |> a64_bind(lp)
+    |> a64_cbz32(22, done)
+    |> a64_imm32(Gp(0), 1)
+    |> a64_mov(Gp(1), Gp(21))
+    |> a64_mov(Gp(2), Gp(22))
+    |> a64_bl_stub(write_stub)
+    # cmp x0, #0; b.gt +3 (skips mov w0,#99 + b epi)
+    |> a64_word(u32(0xF100, 0x001F))
+    |> a64_word(u32(0x5400, 0x006C))
+    |> a64_imm32(Gp(0), 99)
+    |> a64_b(epi)
+    |> a64_add_rr64(21, 21, 0)
+    |> a64_sub_rr64(22, 22, 0)
+    |> a64_b(lp)
+    |> a64_bind(done)
+}
+
+# ---- Extra x86_64 register number helper & encodings ----
+
+pub fn xreg_num(r: X64Reg) -> Int {
+  r match {
+    Rax   -> 0
+    Rcx   -> 1
+    Rdx   -> 2
+    Rbx   -> 3
+    Rsp   -> 4
+    Rbp   -> 5
+    Rsi   -> 6
+    Rdi   -> 7
+    Reg8  -> 8
+    Reg9  -> 9
+    Reg10 -> 10
+    Reg11 -> 11
+    Reg12 -> 12
+    Reg13 -> 13
+    Reg14 -> 14
+    Reg15 -> 15
+  }
+}
+
+fn rex_byte(w: Int, r: Int, x: Int, b: Int) -> Int {
+  Int.bit_or(
+    0x40,
+    Int.bit_or(
+      Int.shift_left(w, 3),
+      Int.bit_or(
+        Int.shift_left(Int.shift_right_unsigned(r, 3), 2),
+        Int.bit_or(
+          Int.shift_left(Int.shift_right_unsigned(x, 3), 1),
+          Int.shift_right_unsigned(b, 3),
+        ),
+      ),
+    ),
+  )
+}
+
+## Encodes `sub dst, src` (64-bit).
+pub fn x64_sub_rr64(b: X64Asm, dst: X64Reg, src: X64Reg) -> X64Asm {
+  d = xreg_num(dst)
+  s = xreg_num(src)
+  x64_raw(
+    b,
+    bytes_of(
+      [
+        rex_byte(1, s, 0, d),
+        0x29,
+        Int.bit_or(0xC0, Int.bit_or(Int.shift_left(Int.bit_and(s, 7), 3), Int.bit_and(d, 7))),
+      ],
+    ),
+  )
+}
+
+## Encodes `add r64, imm32`.
+pub fn x64_add_r64_imm32(b: X64Asm, dst: X64Reg, imm: Int) -> X64Asm {
+  d = xreg_num(dst)
+  head = [rex_byte(1, 0, 0, d), 0x81, Int.bit_or(0xC0, Int.bit_and(d, 7))]
+  x64_raw(b, bytes_of(List.append(head, little32(imm))))
+}
+
+## Encodes `and r32, imm32`.
+pub fn x64_and_r32_imm32(b: X64Asm, dst: X64Reg, imm: Int) -> X64Asm {
+  d = xreg_num(dst)
+  head = if d >= 8 {
+    [rex_byte(0, 0, 0, d), 0x81, Int.bit_or(0xE0, Int.bit_and(d, 7))]
+  } else {
+    [0x81, Int.bit_or(0xE0, d)]
+  }
+  x64_raw(b, bytes_of(List.append(head, little32(imm))))
+}
+
+## Encodes `cmp r64, imm8` (sign-extended).
+pub fn x64_cmp_r64_imm8(b: X64Asm, dst: X64Reg, imm: Int) -> X64Asm {
+  d = xreg_num(dst)
+  x64_raw(
+    b,
+    bytes_of(
+      [rex_byte(1, 0, 0, d), 0x83, Int.bit_or(0xF8, Int.bit_and(d, 7)), Int.bit_and(imm, 255)],
+    ),
+  )
+}
+
+## Encodes `shl r32, 1`.
+pub fn x64_shl_r32_1(b: X64Asm, dst: X64Reg) -> X64Asm {
+  d = xreg_num(dst)
+  head = if d >= 8 {
+    [rex_byte(0, 0, 0, d), 0xD1, Int.bit_or(0xE0, Int.bit_and(d, 7))]
+  } else {
+    [0xD1, Int.bit_or(0xE0, d)]
+  }
+  x64_raw(b, bytes_of(head))
+}
+
+## Encodes `mov [dst + disp32], src32` (no-SIB except rsp/r12 handled via SIB 0x24).
+pub fn x64_mov_mr32_d(b: X64Asm, base: X64Reg, disp: Int, src: X64Reg) -> X64Asm {
+  bs = xreg_num(base)
+  s = xreg_num(src)
+  pref = if bs >= 8 || s >= 8 { [rex_byte(0, s, 0, bs)] } else { [] }
+  modrm = Int.bit_or(0x80, Int.bit_or(Int.shift_left(Int.bit_and(s, 7), 3), Int.bit_and(bs, 7)))
+  sib = if Int.bit_and(bs, 7) == 4 { [0x24] } else { [] }
+  x64_raw(b, bytes_of(List.flatten([pref, [0x89, modrm], sib, little32(disp)])))
+}
+
+## Encodes `mov r64, [base + disp32]` (already `x64_mov_rm64` exists, this is for arbitrary 8-byte disp32 safely).
+## Encodes `call qword ptr [reg + disp32]` (for COM / vtable dispatch!).
+pub fn x64_call_vtbl(b: X64Asm, obj_reg: X64Reg, vtbl_idx: Int) -> X64Asm {
+  # mov rax, [obj_reg]; call [rax + vtbl_idx * 8]
+  b
+    |> x64_mov_rm64(Rax, obj_reg, 0)
+    |> x64_raw(bytes_of(List.append([0xFF, 0x90], little32(vtbl_idx * 8))))
+}
+
+## Encodes `mov byte ptr [rsp + disp32], imm8` (unused) and `rep movsb` (`rdi`=dst, `rsi`=src, `rcx`=count).
+pub fn x64_rep_movsb(b: X64Asm) -> X64Asm {
+  x64_raw(b, bytes_of([0xF3, 0xA4]))
+}
+
+## Encodes `jle rel32` (uses raw 0x0F 0x8E? Better: use x64_test_rr64 + conditional skips avoiding rel32!).
+pub fn sysv_prologue(b: X64Asm, frame: Int) -> X64Asm fails AsmError {
+  x64_check_frame_align(6, frame)
+  b
+    |> x64_push(Rbp)
+    |> x64_mov_rr(Rbp, Rsp)
+    |> x64_push(Rbx)
+    |> x64_push(Reg12)
+    |> x64_push(Reg13)
+    |> x64_push(Reg14)
+    |> x64_push(Reg15)
+    |> x64_sub_rsp(frame)
+}
+
+pub fn sysv_epilogue(b: X64Asm, frame: Int) -> X64Asm {
+  b
+    |> x64_add_rsp(frame)
+    |> x64_pop(Reg15)
+    |> x64_pop(Reg14)
+    |> x64_pop(Reg13)
+    |> x64_pop(Reg12)
+    |> x64_pop(Rbx)
+    |> x64_pop(Rbp)
+    |> x64_ret()
+}
+
+pub fn sysv_zero_frame(b: X64Asm, off: Int, len: Int) -> X64Asm {
+  b0 = x64_xor_rr32(b, Rax, Rax)
+  List.fold(List.range(0, len / 8), b0, |acc, i| x64_mov_mr64(acc, Rsp, off + i * 8, Rax))
+}
+
+pub fn sysv_abort_nz32(b: X64Asm, reg: X64Reg, code: Int, epi: Int) -> X64Asm {
+  (b1, ok) = x64_label(b)
+  b1
+    |> x64_test_rr32(reg, reg)
+    |> x64_je(ok)
+    |> x64_raw(bytes_of(List.append([0xB8], little32(code))))
+    |> x64_jmp(epi)
+    |> x64_bind(ok)
+}
+
+pub fn sysv_abort_z64(b: X64Asm, reg: X64Reg, code: Int, epi: Int) -> X64Asm {
+  (b1, ok) = x64_label(b)
+  b1
+    |> x64_test_rr64(reg, reg)
+    |> x64_jne(ok)
+    |> x64_raw(bytes_of(List.append([0xB8], little32(code))))
+    |> x64_jmp(epi)
+    |> x64_bind(ok)
+}
+
+## Writes `len_reg` (r13) bytes from `ptr_reg` (r12) to fd 1 using `write_stub`, handling partial writes.
+## Clobbers rax, rdi, rsi, rdx, rcx, r11, r12, r13.
+pub fn sysv_write_all_fd1(b: X64Asm, write_stub: Int, epi: Int) -> X64Asm {
+  (b1, lp) = x64_label(b)
+  (b2, fail_wr) = x64_label(b1)
+  (b3, done) = x64_label(b2)
+  b3
+    |> x64_bind(lp)
+    |> x64_test_rr64(Reg13, Reg13)
+    |> x64_je(done)
+    |> x64_raw(bytes_of([0xBF, 1, 0, 0, 0]))
+    |> x64_mov_rr(Rsi, Reg12)
+    |> x64_mov_rr(Rdx, Reg13)
+    |> x64_call_stub(write_stub)
+    |> x64_test_rr64(Rax, Rax)
+    |> x64_je(fail_wr)
+    |> x64_jl(fail_wr)
+    |> x64_add_rr64(Reg12, Rax)
+    |> x64_sub_rr64(Reg13, Rax)
+    |> x64_jmp(lp)
+    |> x64_bind(fail_wr)
+    |> x64_raw(bytes_of(List.append([0xB8], little32(99))))
+    |> x64_jmp(epi)
+    |> x64_bind(done)
+}
+
+pub fn win64_fail_nz(b: X64Asm, text_rva: Int, exit_slot: Int, code: Int) -> X64Asm {
+  (b1, ok) = x64_label(b)
+  b1
+    |> x64_test_rr32(Rax, Rax)
+    |> x64_je(ok)
+    |> x64_raw(bytes_of(List.append([0xB9], little32(code))))
+    |> x64_call_iat(text_rva, exit_slot)
+    |> x64_bind(ok)
+}
+
+pub fn win64_fail_z64(b: X64Asm, text_rva: Int, exit_slot: Int, code: Int) -> X64Asm {
+  (b1, ok) = x64_label(b)
+  b1
+    |> x64_test_rr64(Rax, Rax)
+    |> x64_jne(ok)
+    |> x64_raw(bytes_of(List.append([0xB9], little32(code))))
+    |> x64_call_iat(text_rva, exit_slot)
+    |> x64_bind(ok)
+}
+
+## Writes `len_reg` bytes from `buf_reg` to stdout handle in `r12`. Scratch `[rsp+0x60]` receives bytesWritten.
+pub fn win64_write(
+  b: X64Asm,
+  text_rva: Int,
+  write_slot: Int,
+  buf_reg: X64Reg,
+  len_reg: X64Reg,
+) -> X64Asm {
+  b
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_mov_rr(Rcx, Reg12)
+    |> x64_mov_rr(Rdx, buf_reg)
+    |> x64_mov_rr32(Reg8, len_reg)
+    |> x64_lea_disp(Reg9, Rsp, 0x60)
+    |> x64_call_iat(text_rva, write_slot)
+}
+
+## Emits `count` u32 values from `[r14]` as uppercase hex into `[r15]` using `hex_lut_lbl`, then writes to stdout.
+## Caller sets `r14` = src ptr, `r15` = scratch hex buffer (count * 8 bytes), `r12` = stdout handle.
+pub fn win64_dump_u32_hex(
+  b: X64Asm,
+  text_rva: Int,
+  write_slot: Int,
+  hex_lut_lbl: Int,
+  count: Int,
+) -> X64Asm fails AsmError {
+  (b1, lp) = x64_label(b)
+  b2 = b1 |> x64_xor_rr32(Rbx, Rbx) |> x64_bind(lp)
+  b3 = b2
+    |> x64_mov_rr(Rdi, Rbx)
+    |> x64_shl_r64_imm8(Rdi, 2)
+    |> x64_add_rr64(Rdi, Reg14)
+    |> x64_mov_rm32(Reg13, Rdi, 0)
+    |> x64_mov_rr(Rsi, Rbx)
+    |> x64_shl_r64_imm8(Rsi, 3)
+    |> x64_add_rr64(Rsi, Reg15)
+    |> x64_lea_rip(Reg10, hex_lut_lbl)
+  b4 = List.fold(List.range(0, 8), b3, |acc, i| {
+    acc
+      |> x64_mov_rr32(Rax, Reg13)
+      |> x64_shr_r32_imm8(Rax, (7 - i) * 4)
+      |> x64_and_r32_imm8(Rax, 0x0F)
+      |> x64_movzx_r64_m8_idx(Rax, Reg10, Rax)
+      |> x64_raw(bytes_of(List.append([0x41, 0xBB], little32(i))))
+      |> x64_mov_m8_idx_r(Rsi, Reg11, Rax)
+  })
+  b4
+    |> x64_add_r32_imm8(Rbx, 1)
+    |> x64_cmp_r32_imm(Rbx, count)
+    |> x64_jl(lp)
+    |> x64_raw(bytes_of(List.append([0x41, 0xBD], little32(count * 8))))
+    |> win64_write(text_rva, write_slot, Reg15, Reg13)
+}
+
+## Emits `strlen(cstr_reg)` -> writes cstr + "\n" to stdout handle in `r12`.
+pub fn win64_puts_ptr(
+  b: X64Asm,
+  text_rva: Int,
+  write_slot: Int,
+  cstr_reg: X64Reg,
+  nl_lbl: Int,
+) -> X64Asm fails AsmError {
+  (b1, sl_lp) = x64_label(b)
+  (b2, sl_dn) = x64_label(b1)
+  b2
+    |> x64_mov_rr(Rdi, cstr_reg)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_bind(sl_lp)
+    |> x64_movzx_r64_m8_idx(Reg10, Rdi, Rax)
+    |> x64_test_rr32(Reg10, Reg10)
+    |> x64_je(sl_dn)
+    |> x64_add_r32_imm8(Rax, 1)
+    |> x64_jmp(sl_lp)
+    |> x64_bind(sl_dn)
+    |> x64_mov_rr32(Reg13, Rax)
+    |> win64_write(text_rva, write_slot, Rdi, Reg13)
+    |> x64_lea_rip(Rdi, nl_lbl)
+    |> x64_raw(bytes_of(List.append([0x41, 0xBD], little32(1))))
+    |> win64_write(text_rva, write_slot, Rdi, Reg13)
+}

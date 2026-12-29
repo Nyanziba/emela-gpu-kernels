@@ -1,0 +1,1097 @@
+# Pure-Emela Vulkan 1.0 SPIR-V compute runners for:
+# - Linux x86_64 ELF64 (libc.so.6 + libvulkan.so.1) -> Intel ANV & AMD RADV
+# - Windows x86_64 PE32+ (KERNEL32.DLL + VULKAN-1.DLL) -> NVIDIA RTX 4090
+# Dynamically picks first hardware GPU (discrete/integrated), compute queue family, and
+# HOST_VISIBLE | HOST_COHERENT memory type matching memRequirements.memoryTypeBits.
+
+import AsmUtil.{
+  sysv_abort_nz32,
+  sysv_abort_z64,
+  sysv_epilogue,
+  sysv_prologue,
+  sysv_write_all_fd1,
+  win64_dump_u32_hex,
+  win64_fail_nz,
+  win64_fail_z64,
+  win64_puts_ptr,
+  x64_cmp_r64_imm8,
+  x64_mov_mr32_d,
+  x64_rep_movsb,
+  x64_shl_r32_1,
+}
+import Cabi.Asm.{
+  AsmError,
+  Rax,
+  Rbp,
+  Rbx,
+  Rcx,
+  Rdi,
+  Rdx,
+  Reg12,
+  Reg13,
+  Reg14,
+  Reg15,
+  Reg8,
+  Reg9,
+  Rsi,
+  Rsp,
+  X64Asm,
+  bytes_of,
+  cstr_bytes,
+  x64_add_r32_imm8,
+  x64_add_rr64,
+  x64_and_r32_imm8,
+  x64_bind,
+  x64_call_iat,
+  x64_call_lbl,
+  x64_call_stub,
+  x64_check_frame_align,
+  x64_cmp_r32_imm,
+  x64_finish,
+  x64_je,
+  x64_jl,
+  x64_jmp,
+  x64_jne,
+  x64_label,
+  x64_lea_disp,
+  x64_lea_rip,
+  x64_mov_imm32,
+  x64_mov_imm64,
+  x64_mov_mr32,
+  x64_mov_mr64,
+  x64_mov_rm32,
+  x64_mov_rm64,
+  x64_mov_rr,
+  x64_mov_rr32,
+  x64_new,
+  x64_push,
+  x64_rodata,
+  x64_shl_r64_imm8,
+  x64_sub_rsp,
+  x64_test_rr32,
+  x64_test_rr64,
+  x64_xor_rr32,
+}
+import Cabi.Linker.{
+  Dll,
+  LinkerError,
+  emit_elf64_dynamic,
+  emit_pe32_plus,
+  pe32_rdata_rva_for_text,
+  verify_elf64_invariants,
+  verify_pe32_invariants,
+}
+import Std.Bytes.{Bytes}
+
+# Shared scratch arena layout (8192 B zero-initialized, base pointer held in `r15`!):
+# 0x0000: VkApplicationInfo (48B)
+# 0x0040: VkInstanceCreateInfo (64B)
+# 0x0080: VkInstance(8), dev_cnt(4), phys_devs[8](64)
+# 0x0100: VkPhysicalDeviceProperties (1024B; deviceType@0x110, deviceName@0x114)
+# 0x0500: chosen_phys(8), qf_cnt(4), qf_idx(4), chosen_mem(4), mem_bits(4), q_prio(4)=1.0f
+# 0x0540: VkQueueFamilyProperties[16] (384B; stride 24)
+# 0x0700: VkPhysicalDeviceMemoryProperties (1024B; count@0x700, types@0x704 stride 8)
+# 0x0B00: VkDeviceQueueCreateInfo (40B)
+# 0x0B40: VkDeviceCreateInfo (72B)
+# 0x0BA0: VkDevice(8), VkQueue(8), VkBuffer(8), VkDeviceMemory(8), mappedPtr(8)
+# 0x0BE0: VkBufferCreateInfo (56B)
+# 0x0C20: VkMemoryRequirements (24B; size@0xC20, memTypeBits@0xC30)
+# 0x0C40: VkMemoryAllocateInfo (32B)
+# 0x0C80: VkShaderModuleCreateInfo (40B), shaderMod(8)@0x0CB0
+# 0x0CC0: VkDescriptorSetLayoutBinding (24B), VkDescriptorSetLayoutCreateInfo (32B)@0x0CE0, dsl(8)@0x0D00
+# 0x0D20: VkPipelineLayoutCreateInfo (48B), pipeLayout(8)@0x0D50
+# 0x0D60: VkComputePipelineCreateInfo (96B), pipe(8)@0x0DC0
+# 0x0DE0: VkDescriptorPoolSize (8B), VkDescriptorPoolCreateInfo (40B)@0x0DF0, dpool(8)@0x0E20
+# 0x0E30: VkDescriptorSetAllocateInfo (40B), dset(8)@0x0E60
+# 0x0E70: VkDescriptorBufferInfo (24B), VkWriteDescriptorSet (64B)@0x0E90
+# 0x0EE0: VkCommandPoolCreateInfo (24B), cpool(8)@0x0F00
+# 0x0F10: VkCommandBufferAllocateInfo (32B), cbuf(8)@0x0F30
+# 0x0F40: VkCommandBufferBeginInfo (32B)
+# 0x0F60: VkSubmitInfo (72B)
+# 0x1000: readback u32[256] (1024B)
+# 0x1400: hex scratch (2048B) for Windows
+
+const VK_APP: Int = 0x0000
+const VK_ICI: Int = 0x0040
+const VK_INST: Int = 0x0080
+const VK_DCNT: Int = 0x0088
+const VK_DEVS: Int = 0x0090
+const VK_PROPS: Int = 0x0100
+const VK_PHYS: Int = 0x0500
+const VK_QCNT: Int = 0x0508
+const VK_QIDX: Int = 0x050C
+const VK_MIDX: Int = 0x0510
+const VK_QPRIO: Int = 0x0518
+const VK_QPROPS: Int = 0x0540
+const VK_MPROPS: Int = 0x0700
+const VK_DQCI: Int = 0x0B00
+const VK_DCI: Int = 0x0B40
+const VK_DEV: Int = 0x0BA0
+const VK_QUE: Int = 0x0BA8
+const VK_BUF: Int = 0x0BB0
+const VK_MEM: Int = 0x0BB8
+const VK_MAP: Int = 0x0BC0
+const VK_BCI: Int = 0x0BE0
+const VK_MREQ: Int = 0x0C20
+const VK_MAI: Int = 0x0C40
+const VK_SMCI: Int = 0x0C80
+const VK_SMOD: Int = 0x0CB0
+const VK_DSLB: Int = 0x0CC0
+const VK_DSLCI: Int = 0x0CE0
+const VK_DSL: Int = 0x0D00
+const VK_PLCI: Int = 0x0D20
+const VK_PLAY: Int = 0x0D50
+const VK_CPCI: Int = 0x0D60
+const VK_PIPE: Int = 0x0DC0
+const VK_DPSZ: Int = 0x0DE0
+const VK_DPCI: Int = 0x0DF0
+const VK_DPOOL: Int = 0x0E20
+const VK_DSAI: Int = 0x0E30
+const VK_DSET: Int = 0x0E60
+const VK_DBI: Int = 0x0E70
+const VK_WDS: Int = 0x0E90
+const VK_CPOLCI: Int = 0x0EE0
+const VK_CPOOL: Int = 0x0F00
+const VK_CBAI: Int = 0x0F10
+const VK_CBUF: Int = 0x0F30
+const VK_CBBI: Int = 0x0F40
+const VK_SUB: Int = 0x0F60
+const VK_OUT: Int = 0x1000
+const VK_HEX: Int = 0x1400
+
+fn set_u32(b: X64Asm, off: Int, val: Int) -> X64Asm {
+  b |> x64_mov_imm32(Rax, val) |> x64_mov_mr32_d(Reg15, off, Rax)
+}
+
+fn set_ptr_arena(b: X64Asm, off: Int, target_off: Int) -> X64Asm {
+  b |> x64_lea_disp(Rax, Reg15, target_off) |> x64_mov_mr64(Reg15, off, Rax)
+}
+
+fn set_ptr_lbl(b: X64Asm, off: Int, lbl: Int) -> X64Asm fails AsmError {
+  b |> x64_lea_rip(Rax, lbl) |> x64_mov_mr64(Reg15, off, Rax)
+}
+
+pub fn emit_linux_x64_vulkan_compute(spv: Bytes, init_1024: Bytes) -> Bytes
+  fails AsmError | LinkerError {
+  spv_len = Bytes.size(spv)
+  if spv_len == 0 || spv_len % 4 != 0 {
+    fail LinkerError("BAD_SPIRV", "SPIR-V size must be nonzero multiple of 4, got #{spv_len}")
+  }
+  if Bytes.size(init_1024) != 1024 {
+    fail LinkerError("BAD_BUF_SIZE", "expected 1024B init buffer")
+  }
+
+  b0 = x64_new()
+  (b1, c_app) = x64_rodata(b0, cstr_bytes("emela_vk"))
+  (b2, c_main) = x64_rodata(b1, cstr_bytes("main"))
+  (b3, c_init) = x64_rodata(b2, init_1024)
+  (b4, c_spv) = x64_rodata(b3, spv)
+  (b5, main_lbl) = x64_label(b4)
+  (b6, dev_lp) = x64_label(b5)
+  (b7, dev_next) = x64_label(b6)
+  (b8, dev_found) = x64_label(b7)
+  (b9, dev_picked) = x64_label(b8)
+  (b10, qf_lp) = x64_label(b9)
+  (b11, qf_ok) = x64_label(b10)
+  (b12, mem_lp) = x64_label(b11)
+  (b13, mem_next) = x64_label(b12)
+  (b14, mem_ok) = x64_label(b13)
+  (b15, epi) = x64_label(b14)
+
+  # Stubs: 0=exit, 1=puts, 2=fflush, 3=write, 4=calloc
+  # 5=vkCreateInstance, 6=vkEnumeratePhysicalDevices, 7=vkGetPhysicalDeviceProperties,
+  # 8=vkGetPhysicalDeviceQueueFamilyProperties, 9=vkGetPhysicalDeviceMemoryProperties,
+  # 10=vkCreateDevice, 11=vkGetDeviceQueue, 12=vkCreateBuffer, 13=vkGetBufferMemoryRequirements,
+  # 14=vkAllocateMemory, 15=vkBindBufferMemory, 16=vkMapMemory, 17=vkUnmapMemory,
+  # 18=vkCreateShaderModule, 19=vkCreateDescriptorSetLayout, 20=vkCreatePipelineLayout,
+  # 21=vkCreateComputePipelines, 22=vkCreateDescriptorPool, 23=vkAllocateDescriptorSets,
+  # 24=vkUpdateDescriptorSets, 25=vkCreateCommandPool, 26=vkAllocateCommandBuffers,
+  # 27=vkBeginCommandBuffer, 28=vkCmdBindPipeline, 29=vkCmdBindDescriptorSets,
+  # 30=vkCmdDispatch, 31=vkEndCommandBuffer, 32=vkQueueSubmit, 33=vkQueueWaitIdle
+  frame = 24
+  b16 = b15
+    |> x64_call_lbl(main_lbl)
+    |> x64_mov_rr32(Rdi, Rax)
+    |> x64_call_stub(0)
+    |> x64_bind(main_lbl)
+  b17 = sysv_prologue(b16, frame)
+  b18 = b17
+    # r15 = calloc(1, 8192)
+    |> x64_mov_imm64(Rdi, 1, 0)
+    |> x64_mov_imm64(Rsi, 8192, 0)
+    |> x64_call_stub(4)
+    |> sysv_abort_z64(Rax, 9, epi)
+    |> x64_mov_rr(Reg15, Rax)
+    # VkApplicationInfo & VkInstanceCreateInfo
+    |> set_ptr_lbl(VK_APP + 16, c_app)
+    |> set_u32(VK_APP + 24, 1)
+    |> set_ptr_lbl(VK_APP + 32, c_app)
+    |> set_u32(VK_APP + 40, 1)
+    |> set_u32(VK_APP + 44, 0x400000)
+    |> set_u32(VK_ICI + 0, 1)
+    |> set_ptr_arena(VK_ICI + 24, VK_APP)
+    |> x64_lea_disp(Rdi, Reg15, VK_ICI)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_lea_disp(Rdx, Reg15, VK_INST)
+    |> x64_call_stub(5)
+    |> sysv_abort_nz32(Rax, 10, epi)
+    # Enumerate up to 8 physical devices
+    |> set_u32(VK_DCNT, 8)
+    |> x64_mov_rm64(Rdi, Reg15, VK_INST)
+    |> x64_lea_disp(Rsi, Reg15, VK_DCNT)
+    |> x64_lea_disp(Rdx, Reg15, VK_DEVS)
+    |> x64_call_stub(6)
+    |> x64_mov_rm32(Rax, Reg15, VK_DCNT)
+    |> sysv_abort_z64(Rax, 11, epi)
+    # Pick first hardware GPU (deviceType 1=integrated or 2=discrete), fallback dev[0]
+    |> x64_mov_rm64(Rax, Reg15, VK_DEVS)
+    |> x64_mov_mr64(Reg15, VK_PHYS, Rax)
+    |> x64_xor_rr32(Rbx, Rbx)
+    |> x64_bind(dev_lp)
+    |> x64_mov_rm32(Rax, Reg15, VK_DCNT)
+    |> x64_cmp_r32_imm(Rbx, 8)
+    |> x64_je(dev_picked)
+    |> x64_lea_disp(Rdi, Reg15, VK_DEVS)
+    |> x64_mov_rr(Rcx, Rbx)
+    |> x64_shl_r64_imm8(Rcx, 3)
+    |> x64_add_rr64(Rdi, Rcx)
+    |> x64_mov_rm64(Rdi, Rdi, 0)
+    |> x64_test_rr64(Rdi, Rdi)
+    |> x64_je(dev_picked)
+    |> x64_lea_disp(Rsi, Reg15, VK_PROPS)
+    |> x64_call_stub(7)
+    |> x64_mov_rm32(Rax, Reg15, VK_PROPS + 16)
+    |> x64_cmp_r32_imm(Rax, 1)
+    |> x64_je(dev_found)
+    |> x64_cmp_r32_imm(Rax, 2)
+    |> x64_je(dev_found)
+    |> x64_bind(dev_next)
+    |> x64_add_r32_imm8(Rbx, 1)
+    |> x64_jmp(dev_lp)
+    |> x64_bind(dev_found)
+    |> x64_lea_disp(Rdi, Reg15, VK_DEVS)
+    |> x64_mov_rr(Rcx, Rbx)
+    |> x64_shl_r64_imm8(Rcx, 3)
+    |> x64_add_rr64(Rdi, Rcx)
+    |> x64_mov_rm64(Rax, Rdi, 0)
+    |> x64_mov_mr64(Reg15, VK_PHYS, Rax)
+    |> x64_bind(dev_picked)
+    # Query chosen device props & print deviceName
+    |> x64_mov_rm64(Rdi, Reg15, VK_PHYS)
+    |> x64_lea_disp(Rsi, Reg15, VK_PROPS)
+    |> x64_call_stub(7)
+    |> x64_lea_disp(Rdi, Reg15, VK_PROPS + 20)
+    |> x64_call_stub(1)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_call_stub(2)
+    # Find compute queue family (queueFlags & 2)
+    |> set_u32(VK_QCNT, 16)
+    |> x64_mov_rm64(Rdi, Reg15, VK_PHYS)
+    |> x64_lea_disp(Rsi, Reg15, VK_QCNT)
+    |> x64_lea_disp(Rdx, Reg15, VK_QPROPS)
+    |> x64_call_stub(8)
+    |> x64_xor_rr32(Rbx, Rbx)
+    |> x64_bind(qf_lp)
+    |> x64_cmp_r32_imm(Rbx, 16)
+    |> x64_je(qf_ok)
+    |> x64_mov_rr(Rax, Rbx)
+    |> x64_shl_r64_imm8(Rax, 3)
+    |> x64_lea_disp(Rdi, Reg15, VK_QPROPS)
+    |> x64_add_rr64(Rdi, Rax)
+    |> x64_add_rr64(Rdi, Rax)
+    |> x64_add_rr64(Rdi, Rax)
+    |> x64_mov_rm32(Rax, Rdi, 0)
+    |> x64_and_r32_imm8(Rax, 2)
+    |> x64_test_rr32(Rax, Rax)
+    |> x64_jne(qf_ok)
+    |> x64_add_r32_imm8(Rbx, 1)
+    |> x64_jmp(qf_lp)
+    |> x64_bind(qf_ok)
+    |> x64_mov_mr32_d(Reg15, VK_QIDX, Rbx)
+    # Create logical device + queue
+    |> set_u32(VK_QPRIO, 0x3F800000)
+    |> set_u32(VK_DQCI + 0, 2)
+    |> x64_mov_rm32(Rax, Reg15, VK_QIDX)
+    |> x64_mov_mr32_d(Reg15, VK_DQCI + 20, Rax)
+    |> set_u32(VK_DQCI + 24, 1)
+    |> set_ptr_arena(VK_DQCI + 32, VK_QPRIO)
+    |> set_u32(VK_DCI + 0, 3)
+    |> set_u32(VK_DCI + 20, 1)
+    |> set_ptr_arena(VK_DCI + 24, VK_DQCI)
+    |> x64_mov_rm64(Rdi, Reg15, VK_PHYS)
+    |> x64_lea_disp(Rsi, Reg15, VK_DCI)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_disp(Rcx, Reg15, VK_DEV)
+    |> x64_call_stub(10)
+    |> sysv_abort_nz32(Rax, 12, epi)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_mov_rm32(Rsi, Reg15, VK_QIDX)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_disp(Rcx, Reg15, VK_QUE)
+    |> x64_call_stub(11)
+    # Create 1024B STORAGE_BUFFER
+    |> set_u32(VK_BCI + 0, 12)
+    |> set_u32(VK_BCI + 24, 1024)
+    |> set_u32(VK_BCI + 32, 0x20)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_lea_disp(Rsi, Reg15, VK_BCI)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_disp(Rcx, Reg15, VK_BUF)
+    |> x64_call_stub(12)
+    |> sysv_abort_nz32(Rax, 13, epi)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_mov_rm64(Rsi, Reg15, VK_BUF)
+    |> x64_lea_disp(Rdx, Reg15, VK_MREQ)
+    |> x64_call_stub(13)
+    # Find HOST_VISIBLE|HOST_COHERENT (6) memory type matching memoryTypeBits
+    |> x64_mov_rm64(Rdi, Reg15, VK_PHYS)
+    |> x64_lea_disp(Rsi, Reg15, VK_MPROPS)
+    |> x64_call_stub(9)
+    |> x64_xor_rr32(Rbx, Rbx)
+    |> x64_mov_imm32(Reg14, 1)
+    |> x64_bind(mem_lp)
+    |> x64_cmp_r32_imm(Rbx, 32)
+    |> x64_je(mem_ok)
+    |> x64_mov_rm32(Rax, Reg15, VK_MREQ + 16)
+    |> x64_test_rr32(Rax, Reg14)
+    |> x64_je(mem_next)
+    |> x64_lea_disp(Rdi, Reg15, VK_MPROPS + 4)
+    |> x64_mov_rr(Rcx, Rbx)
+    |> x64_shl_r64_imm8(Rcx, 3)
+    |> x64_add_rr64(Rdi, Rcx)
+    |> x64_mov_rm32(Rax, Rdi, 0)
+    |> x64_and_r32_imm8(Rax, 6)
+    |> x64_cmp_r32_imm(Rax, 6)
+    |> x64_je(mem_ok)
+    |> x64_bind(mem_next)
+    |> x64_shl_r32_1(Reg14)
+    |> x64_add_r32_imm8(Rbx, 1)
+    |> x64_jmp(mem_lp)
+    |> x64_bind(mem_ok)
+    |> x64_mov_mr32_d(Reg15, VK_MIDX, Rbx)
+    # Allocate + bind + map + copy init_1024 + unmap
+    |> set_u32(VK_MAI + 0, 5)
+    |> x64_mov_rm64(Rax, Reg15, VK_MREQ)
+    |> x64_mov_mr64(Reg15, VK_MAI + 16, Rax)
+    |> x64_mov_rm32(Rax, Reg15, VK_MIDX)
+    |> x64_mov_mr32_d(Reg15, VK_MAI + 24, Rax)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_lea_disp(Rsi, Reg15, VK_MAI)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_disp(Rcx, Reg15, VK_MEM)
+    |> x64_call_stub(14)
+    |> sysv_abort_nz32(Rax, 14, epi)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_mov_rm64(Rsi, Reg15, VK_BUF)
+    |> x64_mov_rm64(Rdx, Reg15, VK_MEM)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_call_stub(15)
+    |> sysv_abort_nz32(Rax, 15, epi)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_mov_rm64(Rsi, Reg15, VK_MEM)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_mov_imm64(Rcx, 1024, 0)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Reg15, VK_MAP)
+    |> x64_call_stub(16)
+    |> sysv_abort_nz32(Rax, 16, epi)
+    |> x64_mov_rm64(Rdi, Reg15, VK_MAP)
+    |> x64_lea_rip(Rsi, c_init)
+    |> x64_mov_imm32(Rcx, 1024)
+    |> x64_rep_movsb()
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_mov_rm64(Rsi, Reg15, VK_MEM)
+    |> x64_call_stub(17)
+    # Create shader module, DSL, pipeline layout, compute pipeline
+    |> set_u32(VK_SMCI + 0, 16)
+    |> set_u32(VK_SMCI + 24, spv_len)
+    |> set_ptr_lbl(VK_SMCI + 32, c_spv)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_lea_disp(Rsi, Reg15, VK_SMCI)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_disp(Rcx, Reg15, VK_SMOD)
+    |> x64_call_stub(18)
+    |> sysv_abort_nz32(Rax, 17, epi)
+    |> set_u32(VK_DSLB + 4, 7)
+    |> set_u32(VK_DSLB + 8, 1)
+    |> set_u32(VK_DSLB + 12, 0x20)
+    |> set_u32(VK_DSLCI + 0, 32)
+    |> set_u32(VK_DSLCI + 20, 1)
+    |> set_ptr_arena(VK_DSLCI + 24, VK_DSLB)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_lea_disp(Rsi, Reg15, VK_DSLCI)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_disp(Rcx, Reg15, VK_DSL)
+    |> x64_call_stub(19)
+    |> sysv_abort_nz32(Rax, 18, epi)
+    |> set_u32(VK_PLCI + 0, 30)
+    |> set_u32(VK_PLCI + 20, 1)
+    |> set_ptr_arena(VK_PLCI + 24, VK_DSL)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_lea_disp(Rsi, Reg15, VK_PLCI)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_disp(Rcx, Reg15, VK_PLAY)
+    |> x64_call_stub(20)
+    |> sysv_abort_nz32(Rax, 19, epi)
+    |> set_u32(VK_CPCI + 0, 29)
+    |> set_u32(VK_CPCI + 24, 18)
+    |> set_u32(VK_CPCI + 44, 0x20)
+    |> x64_mov_rm64(Rax, Reg15, VK_SMOD)
+    |> x64_mov_mr64(Reg15, VK_CPCI + 48, Rax)
+    |> set_ptr_lbl(VK_CPCI + 56, c_main)
+    |> x64_mov_rm64(Rax, Reg15, VK_PLAY)
+    |> x64_mov_mr64(Reg15, VK_CPCI + 72, Rax)
+    |> set_u32(VK_CPCI + 88, -1)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_lea_disp(Rcx, Reg15, VK_CPCI)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Reg15, VK_PIPE)
+    |> x64_call_stub(21)
+    |> sysv_abort_nz32(Rax, 20, epi)
+    # Descriptor pool, allocate set, update set
+    |> set_u32(VK_DPSZ + 0, 7)
+    |> set_u32(VK_DPSZ + 4, 1)
+    |> set_u32(VK_DPCI + 0, 33)
+    |> set_u32(VK_DPCI + 20, 1)
+    |> set_u32(VK_DPCI + 24, 1)
+    |> set_ptr_arena(VK_DPCI + 32, VK_DPSZ)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_lea_disp(Rsi, Reg15, VK_DPCI)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_disp(Rcx, Reg15, VK_DPOOL)
+    |> x64_call_stub(22)
+    |> sysv_abort_nz32(Rax, 21, epi)
+    |> set_u32(VK_DSAI + 0, 34)
+    |> x64_mov_rm64(Rax, Reg15, VK_DPOOL)
+    |> x64_mov_mr64(Reg15, VK_DSAI + 16, Rax)
+    |> set_u32(VK_DSAI + 24, 1)
+    |> set_ptr_arena(VK_DSAI + 32, VK_DSL)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_lea_disp(Rsi, Reg15, VK_DSAI)
+    |> x64_lea_disp(Rdx, Reg15, VK_DSET)
+    |> x64_call_stub(23)
+    |> sysv_abort_nz32(Rax, 22, epi)
+    |> x64_mov_rm64(Rax, Reg15, VK_BUF)
+    |> x64_mov_mr64(Reg15, VK_DBI + 0, Rax)
+    |> set_u32(VK_DBI + 16, 1024)
+    |> set_u32(VK_WDS + 0, 35)
+    |> x64_mov_rm64(Rax, Reg15, VK_DSET)
+    |> x64_mov_mr64(Reg15, VK_WDS + 16, Rax)
+    |> set_u32(VK_WDS + 32, 1)
+    |> set_u32(VK_WDS + 36, 7)
+    |> set_ptr_arena(VK_WDS + 48, VK_DBI)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_lea_disp(Rdx, Reg15, VK_WDS)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_call_stub(24)
+    # Command pool, allocate cmd buf, record dispatch(1,1,1), submit, wait
+    |> set_u32(VK_CPOLCI + 0, 39)
+    |> x64_mov_rm32(Rax, Reg15, VK_QIDX)
+    |> x64_mov_mr32_d(Reg15, VK_CPOLCI + 20, Rax)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_lea_disp(Rsi, Reg15, VK_CPOLCI)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_disp(Rcx, Reg15, VK_CPOOL)
+    |> x64_call_stub(25)
+    |> sysv_abort_nz32(Rax, 23, epi)
+    |> set_u32(VK_CBAI + 0, 40)
+    |> x64_mov_rm64(Rax, Reg15, VK_CPOOL)
+    |> x64_mov_mr64(Reg15, VK_CBAI + 16, Rax)
+    |> set_u32(VK_CBAI + 28, 1)
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_lea_disp(Rsi, Reg15, VK_CBAI)
+    |> x64_lea_disp(Rdx, Reg15, VK_CBUF)
+    |> x64_call_stub(26)
+    |> sysv_abort_nz32(Rax, 24, epi)
+    |> set_u32(VK_CBBI + 0, 42)
+    |> set_u32(VK_CBBI + 16, 1)
+    |> x64_mov_rm64(Rdi, Reg15, VK_CBUF)
+    |> x64_lea_disp(Rsi, Reg15, VK_CBBI)
+    |> x64_call_stub(27)
+    |> sysv_abort_nz32(Rax, 25, epi)
+    |> x64_mov_rm64(Rdi, Reg15, VK_CBUF)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_mov_rm64(Rdx, Reg15, VK_PIPE)
+    |> x64_call_stub(28)
+    # vkCmdBindDescriptorSets(cbuf, COMPUTE=1, pipeLayout, 0, 1, &dset, 0, NULL)
+    |> x64_mov_rm64(Rdi, Reg15, VK_CBUF)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_mov_rm64(Rdx, Reg15, VK_PLAY)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_mov_imm32(Reg8, 1)
+    |> x64_lea_disp(Reg9, Reg15, VK_DSET)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0, Rax)
+    |> x64_mov_mr64(Rsp, 8, Rax)
+    |> x64_call_stub(29)
+    |> x64_mov_rm64(Rdi, Reg15, VK_CBUF)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_mov_imm32(Rcx, 1)
+    |> x64_call_stub(30)
+    |> x64_mov_rm64(Rdi, Reg15, VK_CBUF)
+    |> x64_call_stub(31)
+    |> sysv_abort_nz32(Rax, 26, epi)
+    |> set_u32(VK_SUB + 0, 4)
+    |> set_u32(VK_SUB + 40, 1)
+    |> set_ptr_arena(VK_SUB + 48, VK_CBUF)
+    |> x64_mov_rm64(Rdi, Reg15, VK_QUE)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_lea_disp(Rdx, Reg15, VK_SUB)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_call_stub(32)
+    |> sysv_abort_nz32(Rax, 27, epi)
+    |> x64_mov_rm64(Rdi, Reg15, VK_QUE)
+    |> x64_call_stub(33)
+    |> sysv_abort_nz32(Rax, 28, epi)
+    # Map readback and write 1024 raw bytes to stdout
+    |> x64_mov_rm64(Rdi, Reg15, VK_DEV)
+    |> x64_mov_rm64(Rsi, Reg15, VK_MEM)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_mov_imm64(Rcx, 1024, 0)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Reg15, VK_MAP)
+    |> x64_call_stub(16)
+    |> sysv_abort_nz32(Rax, 29, epi)
+    |> x64_mov_rm64(Reg12, Reg15, VK_MAP)
+    |> x64_mov_imm64(Reg13, 1024, 0)
+    |> sysv_write_all_fd1(3, epi)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_bind(epi)
+    |> sysv_epilogue(frame)
+
+  syms = [
+    "exit",
+    "puts",
+    "fflush",
+    "write",
+    "calloc",
+    "vkCreateInstance",
+    "vkEnumeratePhysicalDevices",
+    "vkGetPhysicalDeviceProperties",
+    "vkGetPhysicalDeviceQueueFamilyProperties",
+    "vkGetPhysicalDeviceMemoryProperties",
+    "vkCreateDevice",
+    "vkGetDeviceQueue",
+    "vkCreateBuffer",
+    "vkGetBufferMemoryRequirements",
+    "vkAllocateMemory",
+    "vkBindBufferMemory",
+    "vkMapMemory",
+    "vkUnmapMemory",
+    "vkCreateShaderModule",
+    "vkCreateDescriptorSetLayout",
+    "vkCreatePipelineLayout",
+    "vkCreateComputePipelines",
+    "vkCreateDescriptorPool",
+    "vkAllocateDescriptorSets",
+    "vkUpdateDescriptorSets",
+    "vkCreateCommandPool",
+    "vkAllocateCommandBuffers",
+    "vkBeginCommandBuffer",
+    "vkCmdBindPipeline",
+    "vkCmdBindDescriptorSets",
+    "vkCmdDispatch",
+    "vkEndCommandBuffer",
+    "vkQueueSubmit",
+    "vkQueueWaitIdle",
+  ]
+  (text, rodata) = x64_finish(b18, List.length(syms))
+  bin = emit_elf64_dynamic(
+    False,
+    "/lib64/ld-linux-x86-64.so.2",
+    ["libc.so.6", "libvulkan.so.1"],
+    syms,
+    text,
+    rodata,
+    0,
+  )
+  verify_elf64_invariants(bin, False)
+  bin
+}
+
+fn emit_win64_vk_body(spv: Bytes, init_1024: Bytes, rdata_rva: Int) -> Bytes fails AsmError {
+  spv_len = Bytes.size(spv)
+  text_rva = 0x1000
+  s_getstd = rdata_rva
+  s_write = rdata_rva + 8
+  s_exit = rdata_rva + 16
+  s_alloc = rdata_rva + 24
+  # NULL @ +32
+  v = rdata_rva + 40
+  vk_ci = v
+  vk_epd = v + 8
+  vk_pdp = v + 16
+  vk_qfp = v + 24
+  vk_mp = v + 32
+  vk_cdev = v + 40
+  vk_gdq = v + 48
+  vk_cbuf = v + 56
+  vk_bmr = v + 64
+  vk_amem = v + 72
+  vk_bmem = v + 80
+  vk_map = v + 88
+  vk_unmap = v + 96
+  vk_csmod = v + 104
+  vk_cdsl = v + 112
+  vk_cpl = v + 120
+  vk_ccp = v + 128
+  vk_cdp = v + 136
+  vk_ads = v + 144
+  vk_uds = v + 152
+  vk_ccpol = v + 160
+  vk_acb = v + 168
+  vk_bcb = v + 176
+  vk_cbp = v + 184
+  vk_cbds = v + 192
+  vk_disp = v + 200
+  vk_ecb = v + 208
+  vk_qsub = v + 216
+  vk_qwi = v + 224
+
+  b0 = x64_new()
+  (b1, c_app) = x64_rodata(b0, cstr_bytes("emela_vk"))
+  (b2, c_main) = x64_rodata(b1, cstr_bytes("main"))
+  (b3, c_hex) = x64_rodata(b2, Bytes.encode_utf8("0123456789ABCDEF"))
+  (b4, c_nl) = x64_rodata(b3, bytes_of([10]))
+  (b5, c_init) = x64_rodata(b4, init_1024)
+  (b6, c_spv) = x64_rodata(b5, spv)
+  (b7, dev_lp) = x64_label(b6)
+  (b8, dev_next) = x64_label(b7)
+  (b9, dev_found) = x64_label(b8)
+  (b10, dev_picked) = x64_label(b9)
+  (b11, qf_lp) = x64_label(b10)
+  (b12, qf_ok) = x64_label(b11)
+  (b13, mem_lp) = x64_label(b12)
+  (b14, mem_next) = x64_label(b13)
+  (b15, mem_ok) = x64_label(b14)
+
+  # Frame 0x68 (8+64+0x68=0xB0, 16B aligned); VirtualAlloc(8192) -> r15
+  frame = 0x68
+  x64_check_frame_align(8, frame)
+  b16 = b15
+    |> x64_push(Rbp)
+    |> x64_push(Rbx)
+    |> x64_push(Rdi)
+    |> x64_push(Rsi)
+    |> x64_push(Reg12)
+    |> x64_push(Reg13)
+    |> x64_push(Reg14)
+    |> x64_push(Reg15)
+    |> x64_sub_rsp(frame)
+    |> x64_mov_imm32(Rcx, -11)
+    |> x64_call_iat(text_rva, s_getstd)
+    |> x64_mov_rr(Reg12, Rax)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_mov_imm64(Rdx, 8192, 0)
+    |> x64_mov_imm32(Reg8, 0x3000)
+    |> x64_mov_imm32(Reg9, 4)
+    |> x64_call_iat(text_rva, s_alloc)
+    |> win64_fail_z64(text_rva, s_exit, 9)
+    |> x64_mov_rr(Reg15, Rax)
+    # vkCreateInstance
+    |> set_ptr_lbl(VK_APP + 16, c_app)
+    |> set_u32(VK_APP + 24, 1)
+    |> set_ptr_lbl(VK_APP + 32, c_app)
+    |> set_u32(VK_APP + 40, 1)
+    |> set_u32(VK_APP + 44, 0x400000)
+    |> set_u32(VK_ICI + 0, 1)
+    |> set_ptr_arena(VK_ICI + 24, VK_APP)
+    |> x64_lea_disp(Rcx, Reg15, VK_ICI)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_disp(Reg8, Reg15, VK_INST)
+    |> x64_call_iat(text_rva, vk_ci)
+    |> win64_fail_nz(text_rva, s_exit, 10)
+    # Enumerate devices, pick discrete(2) first else integrated(1) else dev[0]
+    |> set_u32(VK_DCNT, 8)
+    |> x64_mov_rm64(Rcx, Reg15, VK_INST)
+    |> x64_lea_disp(Rdx, Reg15, VK_DCNT)
+    |> x64_lea_disp(Reg8, Reg15, VK_DEVS)
+    |> x64_call_iat(text_rva, vk_epd)
+    |> x64_mov_rm64(Rax, Reg15, VK_DEVS)
+    |> win64_fail_z64(text_rva, s_exit, 11)
+    |> x64_mov_mr64(Reg15, VK_PHYS, Rax)
+    |> x64_xor_rr32(Rbx, Rbx)
+    |> x64_bind(dev_lp)
+    |> x64_cmp_r32_imm(Rbx, 8)
+    |> x64_je(dev_picked)
+    |> x64_lea_disp(Rcx, Reg15, VK_DEVS)
+    |> x64_mov_rr(Rax, Rbx)
+    |> x64_shl_r64_imm8(Rax, 3)
+    |> x64_add_rr64(Rcx, Rax)
+    |> x64_mov_rm64(Rcx, Rcx, 0)
+    |> x64_cmp_r64_imm8(Rcx, 0)
+    |> x64_je(dev_picked)
+    |> x64_lea_disp(Rdx, Reg15, VK_PROPS)
+    |> x64_call_iat(text_rva, vk_pdp)
+    |> x64_mov_rm32(Rax, Reg15, VK_PROPS + 16)
+    |> x64_cmp_r32_imm(Rax, 2)
+    |> x64_je(dev_found)
+    |> x64_bind(dev_next)
+    |> x64_add_r32_imm8(Rbx, 1)
+    |> x64_jmp(dev_lp)
+    |> x64_bind(dev_found)
+    |> x64_lea_disp(Rcx, Reg15, VK_DEVS)
+    |> x64_mov_rr(Rax, Rbx)
+    |> x64_shl_r64_imm8(Rax, 3)
+    |> x64_add_rr64(Rcx, Rax)
+    |> x64_mov_rm64(Rax, Rcx, 0)
+    |> x64_mov_mr64(Reg15, VK_PHYS, Rax)
+    |> x64_bind(dev_picked)
+    |> x64_mov_rm64(Rcx, Reg15, VK_PHYS)
+    |> x64_lea_disp(Rdx, Reg15, VK_PROPS)
+    |> x64_call_iat(text_rva, vk_pdp)
+    # Find compute queue family
+    |> set_u32(VK_QCNT, 16)
+    |> x64_mov_rm64(Rcx, Reg15, VK_PHYS)
+    |> x64_lea_disp(Rdx, Reg15, VK_QCNT)
+    |> x64_lea_disp(Reg8, Reg15, VK_QPROPS)
+    |> x64_call_iat(text_rva, vk_qfp)
+    |> x64_xor_rr32(Rbx, Rbx)
+    |> x64_bind(qf_lp)
+    |> x64_cmp_r32_imm(Rbx, 16)
+    |> x64_je(qf_ok)
+    |> x64_mov_rr(Rax, Rbx)
+    |> x64_shl_r64_imm8(Rax, 3)
+    |> x64_lea_disp(Rdi, Reg15, VK_QPROPS)
+    |> x64_add_rr64(Rdi, Rax)
+    |> x64_add_rr64(Rdi, Rax)
+    |> x64_add_rr64(Rdi, Rax)
+    |> x64_mov_rm32(Rax, Rdi, 0)
+    |> x64_and_r32_imm8(Rax, 2)
+    |> x64_test_rr32(Rax, Rax)
+    |> x64_jne(qf_ok)
+    |> x64_add_r32_imm8(Rbx, 1)
+    |> x64_jmp(qf_lp)
+    |> x64_bind(qf_ok)
+    |> x64_mov_mr32_d(Reg15, VK_QIDX, Rbx)
+    # Device + queue
+    |> set_u32(VK_QPRIO, 0x3F800000)
+    |> set_u32(VK_DQCI + 0, 2)
+    |> x64_mov_rm32(Rax, Reg15, VK_QIDX)
+    |> x64_mov_mr32_d(Reg15, VK_DQCI + 20, Rax)
+    |> set_u32(VK_DQCI + 24, 1)
+    |> set_ptr_arena(VK_DQCI + 32, VK_QPRIO)
+    |> set_u32(VK_DCI + 0, 3)
+    |> set_u32(VK_DCI + 20, 1)
+    |> set_ptr_arena(VK_DCI + 24, VK_DQCI)
+    |> x64_mov_rm64(Rcx, Reg15, VK_PHYS)
+    |> x64_lea_disp(Rdx, Reg15, VK_DCI)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Reg15, VK_DEV)
+    |> x64_call_iat(text_rva, vk_cdev)
+    |> win64_fail_nz(text_rva, s_exit, 12)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_mov_rm32(Rdx, Reg15, VK_QIDX)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Reg15, VK_QUE)
+    |> x64_call_iat(text_rva, vk_gdq)
+    # Buffer + memory requirements
+    |> set_u32(VK_BCI + 0, 12)
+    |> set_u32(VK_BCI + 24, 1024)
+    |> set_u32(VK_BCI + 32, 0x20)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_lea_disp(Rdx, Reg15, VK_BCI)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Reg15, VK_BUF)
+    |> x64_call_iat(text_rva, vk_cbuf)
+    |> win64_fail_nz(text_rva, s_exit, 13)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_mov_rm64(Rdx, Reg15, VK_BUF)
+    |> x64_lea_disp(Reg8, Reg15, VK_MREQ)
+    |> x64_call_iat(text_rva, vk_bmr)
+    # Memory type search
+    |> x64_mov_rm64(Rcx, Reg15, VK_PHYS)
+    |> x64_lea_disp(Rdx, Reg15, VK_MPROPS)
+    |> x64_call_iat(text_rva, vk_mp)
+    |> x64_xor_rr32(Rbx, Rbx)
+    |> x64_mov_imm32(Reg14, 1)
+    |> x64_bind(mem_lp)
+    |> x64_cmp_r32_imm(Rbx, 32)
+    |> x64_je(mem_ok)
+    |> x64_mov_rm32(Rax, Reg15, VK_MREQ + 16)
+    |> x64_test_rr32(Rax, Reg14)
+    |> x64_je(mem_next)
+    |> x64_lea_disp(Rdi, Reg15, VK_MPROPS + 4)
+    |> x64_mov_rr(Rax, Rbx)
+    |> x64_shl_r64_imm8(Rax, 3)
+    |> x64_add_rr64(Rdi, Rax)
+    |> x64_mov_rm32(Rax, Rdi, 0)
+    |> x64_and_r32_imm8(Rax, 6)
+    |> x64_cmp_r32_imm(Rax, 6)
+    |> x64_je(mem_ok)
+    |> x64_bind(mem_next)
+    |> x64_shl_r32_1(Reg14)
+    |> x64_add_r32_imm8(Rbx, 1)
+    |> x64_jmp(mem_lp)
+    |> x64_bind(mem_ok)
+    |> x64_mov_mr32_d(Reg15, VK_MIDX, Rbx)
+    # Allocate + bind + map + copy init + unmap
+    |> set_u32(VK_MAI + 0, 5)
+    |> x64_mov_rm64(Rax, Reg15, VK_MREQ)
+    |> x64_mov_mr64(Reg15, VK_MAI + 16, Rax)
+    |> x64_mov_rm32(Rax, Reg15, VK_MIDX)
+    |> x64_mov_mr32_d(Reg15, VK_MAI + 24, Rax)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_lea_disp(Rdx, Reg15, VK_MAI)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Reg15, VK_MEM)
+    |> x64_call_iat(text_rva, vk_amem)
+    |> win64_fail_nz(text_rva, s_exit, 14)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_mov_rm64(Rdx, Reg15, VK_BUF)
+    |> x64_mov_rm64(Reg8, Reg15, VK_MEM)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_iat(text_rva, vk_bmem)
+    |> win64_fail_nz(text_rva, s_exit, 15)
+    |> x64_mov_imm64(Rax, 0, 0)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_lea_disp(Rax, Reg15, VK_MAP)
+    |> x64_mov_mr64(Rsp, 0x28, Rax)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_mov_rm64(Rdx, Reg15, VK_MEM)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_mov_imm64(Reg9, 1024, 0)
+    |> x64_call_iat(text_rva, vk_map)
+    |> win64_fail_nz(text_rva, s_exit, 16)
+    |> x64_mov_rm64(Rdi, Reg15, VK_MAP)
+    |> x64_lea_rip(Rsi, c_init)
+    |> x64_mov_imm32(Rcx, 1024)
+    |> x64_rep_movsb()
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_mov_rm64(Rdx, Reg15, VK_MEM)
+    |> x64_call_iat(text_rva, vk_unmap)
+    # ShaderModule, DSL, PipelineLayout, ComputePipeline
+    |> set_u32(VK_SMCI + 0, 16)
+    |> set_u32(VK_SMCI + 24, spv_len)
+    |> set_ptr_lbl(VK_SMCI + 32, c_spv)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_lea_disp(Rdx, Reg15, VK_SMCI)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Reg15, VK_SMOD)
+    |> x64_call_iat(text_rva, vk_csmod)
+    |> win64_fail_nz(text_rva, s_exit, 17)
+    |> set_u32(VK_DSLB + 4, 7)
+    |> set_u32(VK_DSLB + 8, 1)
+    |> set_u32(VK_DSLB + 12, 0x20)
+    |> set_u32(VK_DSLCI + 0, 32)
+    |> set_u32(VK_DSLCI + 20, 1)
+    |> set_ptr_arena(VK_DSLCI + 24, VK_DSLB)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_lea_disp(Rdx, Reg15, VK_DSLCI)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Reg15, VK_DSL)
+    |> x64_call_iat(text_rva, vk_cdsl)
+    |> win64_fail_nz(text_rva, s_exit, 18)
+    |> set_u32(VK_PLCI + 0, 30)
+    |> set_u32(VK_PLCI + 20, 1)
+    |> set_ptr_arena(VK_PLCI + 24, VK_DSL)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_lea_disp(Rdx, Reg15, VK_PLCI)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Reg15, VK_PLAY)
+    |> x64_call_iat(text_rva, vk_cpl)
+    |> win64_fail_nz(text_rva, s_exit, 19)
+    |> set_u32(VK_CPCI + 0, 29)
+    |> set_u32(VK_CPCI + 24, 18)
+    |> set_u32(VK_CPCI + 44, 0x20)
+    |> x64_mov_rm64(Rax, Reg15, VK_SMOD)
+    |> x64_mov_mr64(Reg15, VK_CPCI + 48, Rax)
+    |> set_ptr_lbl(VK_CPCI + 56, c_main)
+    |> x64_mov_rm64(Rax, Reg15, VK_PLAY)
+    |> x64_mov_mr64(Reg15, VK_CPCI + 72, Rax)
+    |> set_u32(VK_CPCI + 88, -1)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_lea_disp(Rax, Reg15, VK_PIPE)
+    |> x64_mov_mr64(Rsp, 0x28, Rax)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_mov_imm32(Reg8, 1)
+    |> x64_lea_disp(Reg9, Reg15, VK_CPCI)
+    |> x64_call_iat(text_rva, vk_ccp)
+    |> win64_fail_nz(text_rva, s_exit, 20)
+    # Descriptor pool, set, update
+    |> set_u32(VK_DPSZ + 0, 7)
+    |> set_u32(VK_DPSZ + 4, 1)
+    |> set_u32(VK_DPCI + 0, 33)
+    |> set_u32(VK_DPCI + 20, 1)
+    |> set_u32(VK_DPCI + 24, 1)
+    |> set_ptr_arena(VK_DPCI + 32, VK_DPSZ)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_lea_disp(Rdx, Reg15, VK_DPCI)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Reg15, VK_DPOOL)
+    |> x64_call_iat(text_rva, vk_cdp)
+    |> win64_fail_nz(text_rva, s_exit, 21)
+    |> set_u32(VK_DSAI + 0, 34)
+    |> x64_mov_rm64(Rax, Reg15, VK_DPOOL)
+    |> x64_mov_mr64(Reg15, VK_DSAI + 16, Rax)
+    |> set_u32(VK_DSAI + 24, 1)
+    |> set_ptr_arena(VK_DSAI + 32, VK_DSL)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_lea_disp(Rdx, Reg15, VK_DSAI)
+    |> x64_lea_disp(Reg8, Reg15, VK_DSET)
+    |> x64_call_iat(text_rva, vk_ads)
+    |> win64_fail_nz(text_rva, s_exit, 22)
+    |> x64_mov_rm64(Rax, Reg15, VK_BUF)
+    |> x64_mov_mr64(Reg15, VK_DBI + 0, Rax)
+    |> set_u32(VK_DBI + 16, 1024)
+    |> set_u32(VK_WDS + 0, 35)
+    |> x64_mov_rm64(Rax, Reg15, VK_DSET)
+    |> x64_mov_mr64(Reg15, VK_WDS + 16, Rax)
+    |> set_u32(VK_WDS + 32, 1)
+    |> set_u32(VK_WDS + 36, 7)
+    |> set_ptr_arena(VK_WDS + 48, VK_DBI)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_lea_disp(Reg8, Reg15, VK_WDS)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_iat(text_rva, vk_uds)
+    # Cmd pool, cmd buf, record, submit, wait
+    |> set_u32(VK_CPOLCI + 0, 39)
+    |> x64_mov_rm32(Rax, Reg15, VK_QIDX)
+    |> x64_mov_mr32_d(Reg15, VK_CPOLCI + 20, Rax)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_lea_disp(Rdx, Reg15, VK_CPOLCI)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Reg15, VK_CPOOL)
+    |> x64_call_iat(text_rva, vk_ccpol)
+    |> win64_fail_nz(text_rva, s_exit, 23)
+    |> set_u32(VK_CBAI + 0, 40)
+    |> x64_mov_rm64(Rax, Reg15, VK_CPOOL)
+    |> x64_mov_mr64(Reg15, VK_CBAI + 16, Rax)
+    |> set_u32(VK_CBAI + 28, 1)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_lea_disp(Rdx, Reg15, VK_CBAI)
+    |> x64_lea_disp(Reg8, Reg15, VK_CBUF)
+    |> x64_call_iat(text_rva, vk_acb)
+    |> win64_fail_nz(text_rva, s_exit, 24)
+    |> set_u32(VK_CBBI + 0, 42)
+    |> set_u32(VK_CBBI + 16, 1)
+    |> x64_mov_rm64(Rcx, Reg15, VK_CBUF)
+    |> x64_lea_disp(Rdx, Reg15, VK_CBBI)
+    |> x64_call_iat(text_rva, vk_bcb)
+    |> win64_fail_nz(text_rva, s_exit, 25)
+    |> x64_mov_rm64(Rcx, Reg15, VK_CBUF)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_mov_rm64(Reg8, Reg15, VK_PIPE)
+    |> x64_call_iat(text_rva, vk_cbp)
+    |> x64_mov_imm64(Rax, 1, 0)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_lea_disp(Rax, Reg15, VK_DSET)
+    |> x64_mov_mr64(Rsp, 0x28, Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x30, Rax)
+    |> x64_mov_mr64(Rsp, 0x38, Rax)
+    |> x64_mov_rm64(Rcx, Reg15, VK_CBUF)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_mov_rm64(Reg8, Reg15, VK_PLAY)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_iat(text_rva, vk_cbds)
+    |> x64_mov_rm64(Rcx, Reg15, VK_CBUF)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_mov_imm32(Reg8, 1)
+    |> x64_mov_imm32(Reg9, 1)
+    |> x64_call_iat(text_rva, vk_disp)
+    |> x64_mov_rm64(Rcx, Reg15, VK_CBUF)
+    |> x64_call_iat(text_rva, vk_ecb)
+    |> win64_fail_nz(text_rva, s_exit, 26)
+    |> set_u32(VK_SUB + 0, 4)
+    |> set_u32(VK_SUB + 40, 1)
+    |> set_ptr_arena(VK_SUB + 48, VK_CBUF)
+    |> x64_mov_rm64(Rcx, Reg15, VK_QUE)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_lea_disp(Reg8, Reg15, VK_SUB)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_iat(text_rva, vk_qsub)
+    |> win64_fail_nz(text_rva, s_exit, 27)
+    |> x64_mov_rm64(Rcx, Reg15, VK_QUE)
+    |> x64_call_iat(text_rva, vk_qwi)
+    |> win64_fail_nz(text_rva, s_exit, 28)
+    # Map readback and print deviceName + 2048 uppercase hex chars
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_lea_disp(Rax, Reg15, VK_MAP)
+    |> x64_mov_mr64(Rsp, 0x28, Rax)
+    |> x64_mov_rm64(Rcx, Reg15, VK_DEV)
+    |> x64_mov_rm64(Rdx, Reg15, VK_MEM)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_mov_imm64(Reg9, 1024, 0)
+    |> x64_call_iat(text_rva, vk_map)
+    |> win64_fail_nz(text_rva, s_exit, 29)
+    |> x64_lea_disp(Rax, Reg15, VK_PROPS + 20)
+    |> win64_puts_ptr(text_rva, s_write, Rax, c_nl)
+    |> x64_mov_rm64(Rax, Reg15, VK_MAP)
+    |> x64_mov_rr(Reg14, Rax)
+    |> x64_lea_disp(Reg15, Reg15, VK_HEX)
+    |> win64_dump_u32_hex(text_rva, s_write, c_hex, 256)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_call_iat(text_rva, s_exit)
+
+  (text, rodata) = x64_finish(b16, 0)
+  Bytes.concat([text, rodata])
+}
+
+pub fn emit_windows_x64_vulkan_compute(spv: Bytes, init_1024: Bytes) -> Bytes
+  fails AsmError | LinkerError {
+  spv_len = Bytes.size(spv)
+  if spv_len == 0 || spv_len % 4 != 0 {
+    fail LinkerError("BAD_SPIRV", "SPIR-V size must be nonzero multiple of 4")
+  }
+  if Bytes.size(init_1024) != 1024 {
+    fail LinkerError("BAD_BUF_SIZE", "expected 1024B init buffer")
+  }
+  draft = emit_win64_vk_body(spv, init_1024, 0x2000)
+  rdata_rva = pe32_rdata_rva_for_text(Bytes.size(draft))
+  full = emit_win64_vk_body(spv, init_1024, rdata_rva)
+  bin = emit_pe32_plus(
+    full,
+    0,
+    [
+      Dll("KERNEL32.DLL", ["GetStdHandle", "WriteFile", "ExitProcess", "VirtualAlloc"]),
+      Dll(
+        "VULKAN-1.DLL",
+        [
+          "vkCreateInstance",
+          "vkEnumeratePhysicalDevices",
+          "vkGetPhysicalDeviceProperties",
+          "vkGetPhysicalDeviceQueueFamilyProperties",
+          "vkGetPhysicalDeviceMemoryProperties",
+          "vkCreateDevice",
+          "vkGetDeviceQueue",
+          "vkCreateBuffer",
+          "vkGetBufferMemoryRequirements",
+          "vkAllocateMemory",
+          "vkBindBufferMemory",
+          "vkMapMemory",
+          "vkUnmapMemory",
+          "vkCreateShaderModule",
+          "vkCreateDescriptorSetLayout",
+          "vkCreatePipelineLayout",
+          "vkCreateComputePipelines",
+          "vkCreateDescriptorPool",
+          "vkAllocateDescriptorSets",
+          "vkUpdateDescriptorSets",
+          "vkCreateCommandPool",
+          "vkAllocateCommandBuffers",
+          "vkBeginCommandBuffer",
+          "vkCmdBindPipeline",
+          "vkCmdBindDescriptorSets",
+          "vkCmdDispatch",
+          "vkEndCommandBuffer",
+          "vkQueueSubmit",
+          "vkQueueWaitIdle",
+        ],
+      ),
+    ],
+  )
+  verify_pe32_invariants(bin)
+  bin
+}

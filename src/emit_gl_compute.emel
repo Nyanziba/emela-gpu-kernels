@@ -1,0 +1,323 @@
+# Pure-Emela Linux x86_64 ELF64 GLSL 430 Compute runner (libEGL.so.1 + libGL.so.1 Core 4.3).
+# Prints GL_RENDERER + "\n" + raw 1024-byte SSBO buffer to stdout.
+
+import AsmUtil.{sysv_abort_z64, sysv_epilogue, sysv_prologue, sysv_write_all_fd1}
+import Cabi.Asm.{
+  AsmError,
+  Rax,
+  Rcx,
+  Rdi,
+  Rdx,
+  Reg12,
+  Reg13,
+  Reg14,
+  Reg15,
+  Reg8,
+  Reg9,
+  Rsi,
+  Rsp,
+  X64Asm,
+  cstr_bytes,
+  u32s_le,
+  x64_bind,
+  x64_call_lbl,
+  x64_call_reg,
+  x64_call_stub,
+  x64_finish,
+  x64_je,
+  x64_jne,
+  x64_label,
+  x64_lea_disp,
+  x64_lea_rip,
+  x64_mov_imm32,
+  x64_mov_imm64,
+  x64_mov_mr32,
+  x64_mov_mr64,
+  x64_mov_rm32,
+  x64_mov_rm64,
+  x64_mov_rr,
+  x64_mov_rr32,
+  x64_new,
+  x64_rodata,
+  x64_test_rr64,
+  x64_xor_rr32,
+}
+import Cabi.Egl.{
+  EGL_ALPHA_SIZE,
+  EGL_BLUE_SIZE,
+  EGL_GREEN_SIZE,
+  EGL_NONE,
+  EGL_OPENGL_API,
+  EGL_OPENGL_BIT,
+  EGL_PBUFFER_BIT,
+  EGL_PLATFORM_SURFACELESS_MESA,
+  EGL_RED_SIZE,
+  EGL_RENDERABLE_TYPE,
+  EGL_SURFACE_TYPE,
+  EglError,
+  validate_egl_int_attrs,
+}
+import Cabi.Linker.{LinkerError, emit_elf64_dynamic, verify_elf64_invariants}
+import Std.Bytes.{Bytes}
+
+fn load_proc(b: X64Asm, name_lbl: Int, slot_off: Int, epi: Int) -> X64Asm fails AsmError {
+  b
+    |> x64_lea_rip(Rdi, name_lbl)
+    |> x64_call_stub(4)
+    |> sysv_abort_z64(Rax, 60, epi)
+    |> x64_mov_mr64(Rsp, slot_off, Rax)
+}
+
+pub fn emit_linux_x64_egl_compute(cs_src: String, init_1024: Bytes) -> Bytes
+  fails AsmError | LinkerError | EglError {
+  if Bytes.size(init_1024) != 1024 {
+    fail EglError("BAD_BUF_SIZE", "expected 1024-byte compute buffer, got #{Bytes.size(init_1024)}")
+  }
+  cfg_attrs = [
+    EGL_SURFACE_TYPE,
+    EGL_PBUFFER_BIT,
+    EGL_RED_SIZE,
+    8,
+    EGL_GREEN_SIZE,
+    8,
+    EGL_BLUE_SIZE,
+    8,
+    EGL_ALPHA_SIZE,
+    8,
+    EGL_RENDERABLE_TYPE,
+    EGL_OPENGL_BIT,
+    EGL_NONE,
+  ]
+  ctx_attrs = [0x3098, 4, 0x30FB, 3, 0x30FD, 1, EGL_NONE]
+  validate_egl_int_attrs(cfg_attrs)
+  validate_egl_int_attrs(ctx_attrs)
+
+  b0 = x64_new()
+  (b1, c_plat) = x64_rodata(b0, cstr_bytes("eglGetPlatformDisplay"))
+  (b2, c_cfg) = x64_rodata(b1, u32s_le(cfg_attrs))
+  (b3, c_ctx) = x64_rodata(b2, u32s_le(ctx_attrs))
+  (b4, c_cs) = x64_rodata(b3, cstr_bytes(cs_src))
+  (b5, c_init) = x64_rodata(b4, init_1024)
+  (b6, n_cs) = x64_rodata(b5, cstr_bytes("glCreateShader"))
+  (b7, n_ss) = x64_rodata(b6, cstr_bytes("glShaderSource"))
+  (b8, n_comp) = x64_rodata(b7, cstr_bytes("glCompileShader"))
+  (b9, n_gsiv) = x64_rodata(b8, cstr_bytes("glGetShaderiv"))
+  (b10, n_cp) = x64_rodata(b9, cstr_bytes("glCreateProgram"))
+  (b11, n_att) = x64_rodata(b10, cstr_bytes("glAttachShader"))
+  (b12, n_lnk) = x64_rodata(b11, cstr_bytes("glLinkProgram"))
+  (b13, n_gpiv) = x64_rodata(b12, cstr_bytes("glGetProgramiv"))
+  (b14, n_use) = x64_rodata(b13, cstr_bytes("glUseProgram"))
+  (b15, n_gbuf) = x64_rodata(b14, cstr_bytes("glGenBuffers"))
+  (b16, n_bbuf) = x64_rodata(b15, cstr_bytes("glBindBuffer"))
+  (b17, n_bdat) = x64_rodata(b16, cstr_bytes("glBufferData"))
+  (b18, n_bbas) = x64_rodata(b17, cstr_bytes("glBindBufferBase"))
+  (b19, n_disp) = x64_rodata(b18, cstr_bytes("glDispatchCompute"))
+  (b20, n_mbar) = x64_rodata(b19, cstr_bytes("glMemoryBarrier"))
+  (b21, n_gsub) = x64_rodata(b20, cstr_bytes("glGetBufferSubData"))
+  (b22, main_lbl) = x64_label(b21)
+  (b23, try_def) = x64_label(b22)
+  (b24, have_dpy) = x64_label(b23)
+  (b25, epi) = x64_label(b24)
+
+  # Stubs: 0=exit, 1=puts, 2=fflush, 3=write, 4=eglGetProcAddress, 5=eglGetDisplay,
+  # 6=eglInitialize, 7=eglBindAPI, 8=eglChooseConfig, 9=eglCreateContext,
+  # 10=eglMakeCurrent, 11=glGetString, 12=glFinish
+  # Frame 1240B (8+48+1240=1296, 16B aligned):
+  # [rsp+0]=dpy, 8=cfg, 16=num_cfg, 20=ssbo, 24=ok, 32=src_ptr
+  # [rsp+48..175]=16 GL proc ptrs, [rsp+192..1215]=1024B output buffer
+  frame = 1240
+  b26 = b25
+    |> x64_call_lbl(main_lbl)
+    |> x64_mov_rr32(Rdi, Rax)
+    |> x64_call_stub(0)
+    |> x64_bind(main_lbl)
+  b27 = sysv_prologue(b26, frame)
+  b28 = b27
+    |> x64_lea_rip(Rdi, c_plat)
+    |> x64_call_stub(4)
+    |> x64_test_rr64(Rax, Rax)
+    |> x64_je(try_def)
+    |> x64_mov_imm32(Rdi, EGL_PLATFORM_SURFACELESS_MESA)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_call_reg(Rax)
+    |> x64_test_rr64(Rax, Rax)
+    |> x64_jne(have_dpy)
+    |> x64_bind(try_def)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_call_stub(5)
+    |> x64_bind(have_dpy)
+    |> sysv_abort_z64(Rax, 70, epi)
+    |> x64_mov_mr64(Rsp, 0, Rax)
+    |> x64_mov_rr(Rdi, Rax)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_call_stub(6)
+    |> x64_mov_imm32(Rdi, EGL_OPENGL_API)
+    |> x64_call_stub(7)
+    |> x64_mov_rm64(Rdi, Rsp, 0)
+    |> x64_lea_rip(Rsi, c_cfg)
+    |> x64_lea_disp(Rdx, Rsp, 8)
+    |> x64_mov_imm32(Rcx, 1)
+    |> x64_lea_disp(Reg8, Rsp, 16)
+    |> x64_call_stub(8)
+    |> x64_mov_rm32(Rax, Rsp, 16)
+    |> sysv_abort_z64(Rax, 71, epi)
+    |> x64_mov_rm64(Rdi, Rsp, 0)
+    |> x64_mov_rm64(Rsi, Rsp, 8)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_rip(Rcx, c_ctx)
+    |> x64_call_stub(9)
+    |> sysv_abort_z64(Rax, 72, epi)
+    |> x64_mov_rr(Reg15, Rax)
+    # Surfaceless MakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)
+    |> x64_mov_rm64(Rdi, Rsp, 0)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_mov_rr(Rcx, Reg15)
+    |> x64_call_stub(10)
+    |> sysv_abort_z64(Rax, 73, epi)
+    |> x64_mov_imm32(Rdi, 0x1F01)
+    |> x64_call_stub(11)
+    |> sysv_abort_z64(Rax, 74, epi)
+    |> x64_mov_rr(Rdi, Rax)
+    |> x64_call_stub(1)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_call_stub(2)
+    # Load 16 GL 4.3 compute procs
+    |> load_proc(n_cs, 48, epi)
+    |> load_proc(n_ss, 56, epi)
+    |> load_proc(n_comp, 64, epi)
+    |> load_proc(n_gsiv, 72, epi)
+    |> load_proc(n_cp, 80, epi)
+    |> load_proc(n_att, 88, epi)
+    |> load_proc(n_lnk, 96, epi)
+    |> load_proc(n_gpiv, 104, epi)
+    |> load_proc(n_use, 112, epi)
+    |> load_proc(n_gbuf, 120, epi)
+    |> load_proc(n_bbuf, 128, epi)
+    |> load_proc(n_bdat, 136, epi)
+    |> load_proc(n_bbas, 144, epi)
+    |> load_proc(n_disp, 152, epi)
+    |> load_proc(n_mbar, 160, epi)
+    |> load_proc(n_gsub, 168, epi)
+    # Compile GL_COMPUTE_SHADER (0x91B9)
+    |> x64_mov_imm32(Rdi, 0x91B9)
+    |> x64_mov_rm64(Rax, Rsp, 48)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rr32(Reg12, Rax)
+    |> x64_lea_rip(Rax, c_cs)
+    |> x64_mov_mr64(Rsp, 32, Rax)
+    |> x64_mov_rr32(Rdi, Reg12)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_lea_disp(Rdx, Rsp, 32)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_mov_rm64(Rax, Rsp, 56)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rr32(Rdi, Reg12)
+    |> x64_mov_rm64(Rax, Rsp, 64)
+    |> x64_call_reg(Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr32(Rsp, 24, Rax)
+    |> x64_mov_rr32(Rdi, Reg12)
+    |> x64_mov_imm32(Rsi, 0x8B81)
+    |> x64_lea_disp(Rdx, Rsp, 24)
+    |> x64_mov_rm64(Rax, Rsp, 72)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rm32(Rax, Rsp, 24)
+    |> sysv_abort_z64(Rax, 21, epi)
+    # Link compute program
+    |> x64_mov_rm64(Rax, Rsp, 80)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rr32(Reg14, Rax)
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_mov_rr32(Rsi, Reg12)
+    |> x64_mov_rm64(Rax, Rsp, 88)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_mov_rm64(Rax, Rsp, 96)
+    |> x64_call_reg(Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr32(Rsp, 24, Rax)
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_mov_imm32(Rsi, 0x8B82)
+    |> x64_lea_disp(Rdx, Rsp, 24)
+    |> x64_mov_rm64(Rax, Rsp, 104)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rm32(Rax, Rsp, 24)
+    |> sysv_abort_z64(Rax, 22, epi)
+    # Create SSBO (0x90D2), upload 1024B, bind to binding 0, dispatch (1,1,1)
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_mov_rm64(Rax, Rsp, 112)
+    |> x64_call_reg(Rax)
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 20)
+    |> x64_mov_rm64(Rax, Rsp, 120)
+    |> x64_call_reg(Rax)
+    |> x64_mov_imm32(Rdi, 0x90D2)
+    |> x64_mov_rm32(Rsi, Rsp, 20)
+    |> x64_mov_rm64(Rax, Rsp, 128)
+    |> x64_call_reg(Rax)
+    |> x64_mov_imm32(Rdi, 0x90D2)
+    |> x64_mov_imm64(Rsi, 1024, 0)
+    |> x64_lea_rip(Rdx, c_init)
+    |> x64_mov_imm32(Rcx, 0x88E4)
+    |> x64_mov_rm64(Rax, Rsp, 136)
+    |> x64_call_reg(Rax)
+    |> x64_mov_imm32(Rdi, 0x90D2)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_rm32(Rdx, Rsp, 20)
+    |> x64_mov_rm64(Rax, Rsp, 144)
+    |> x64_call_reg(Rax)
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_mov_rm64(Rax, Rsp, 152)
+    |> x64_call_reg(Rax)
+    # glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT=0x2000 | GL_BUFFER_UPDATE_BARRIER_BIT=0x200)
+    |> x64_mov_imm32(Rdi, 0x2200)
+    |> x64_mov_rm64(Rax, Rsp, 160)
+    |> x64_call_reg(Rax)
+    |> x64_call_stub(12)
+    # Read back 1024B into [rsp+192]
+    |> x64_mov_imm32(Rdi, 0x90D2)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm64(Rdx, 1024, 0)
+    |> x64_lea_disp(Rcx, Rsp, 192)
+    |> x64_mov_rm64(Rax, Rsp, 168)
+    |> x64_call_reg(Rax)
+    |> x64_lea_disp(Reg12, Rsp, 192)
+    |> x64_mov_imm64(Reg13, 1024, 0)
+    |> sysv_write_all_fd1(3, epi)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_bind(epi)
+    |> sysv_epilogue(frame)
+
+  syms = [
+    "exit",
+    "puts",
+    "fflush",
+    "write",
+    "eglGetProcAddress",
+    "eglGetDisplay",
+    "eglInitialize",
+    "eglBindAPI",
+    "eglChooseConfig",
+    "eglCreateContext",
+    "eglMakeCurrent",
+    "glGetString",
+    "glFinish",
+  ]
+  (text, rodata) = x64_finish(b28, List.length(syms))
+  bin = emit_elf64_dynamic(
+    False,
+    "/lib64/ld-linux-x86-64.so.2",
+    ["libc.so.6", "libEGL.so.1", "libGL.so.1"],
+    syms,
+    text,
+    rodata,
+    0,
+  )
+  verify_elf64_invariants(bin, False)
+  bin
+}

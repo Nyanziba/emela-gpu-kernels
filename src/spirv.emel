@@ -1,0 +1,649 @@
+# Pure-Emela SPIR-V 1.0 binary assembler emitting Vulkan 1.0 compute shaders
+# for all 6 kernels in the uniform 1024-byte (256 x 32-bit) buffer ABI.
+
+import Cabi.Asm.{byte_at, u32, u32s_le}
+import Oracle.{
+  BitonicSortU32,
+  Conv2dSobelU32,
+  KernelId,
+  Matmul8x8F32,
+  PrefixScanU32,
+  ReduceSumU32,
+  SaxpyF32,
+  f32_bits_from_quarter,
+}
+import Std.Bytes.{Bytes}
+
+fn op(opcode: Int, words: List[Int]) -> List[Int] {
+  wc = List.length(words) + 1
+  [u32(wc, opcode), ..words]
+}
+
+fn str_words(s: String) -> List[Int] {
+  bs = Bytes.encode_utf8(s)
+  n = Bytes.size(bs)
+  padded = ((n + 1 + 3) / 4) * 4
+  List.map(List.range(0, padded / 4), |wi| {
+    b0 = if wi * 4 < n { byte_at(bs, wi * 4) } else { 0 }
+    b1 = if wi * 4 + 1 < n { byte_at(bs, wi * 4 + 1) } else { 0 }
+    b2 = if wi * 4 + 2 < n { byte_at(bs, wi * 4 + 2) } else { 0 }
+    b3 = if wi * 4 + 3 < n { byte_at(bs, wi * 4 + 3) } else { 0 }
+    Int.bit_or(
+      Int.bit_or(b0, Int.shift_left(b1, 8)),
+      Int.bit_or(Int.shift_left(b2, 16), Int.shift_left(b3, 24)),
+    )
+  })
+}
+
+# Fixed SPIR-V 1.0 ID table shared by all 6 kernels (header/types/constants = IDs 1..49; body starts at 50)
+const ID_MAIN: Int = 1
+const ID_VOID: Int = 2
+const ID_FN_VOID: Int = 3
+const ID_BOOL: Int = 4
+const ID_U32: Int = 5
+const ID_I32: Int = 6
+const ID_F32: Int = 7
+const ID_V3U32: Int = 8
+const ID_PTR_IN_V3U32: Int = 9
+const ID_PTR_IN_U32: Int = 10
+const ID_RT_ARR_U32: Int = 11
+const ID_RT_ARR_F32: Int = 12
+const ID_STRUCT_U32: Int = 13
+const ID_STRUCT_F32: Int = 14
+const ID_PTR_UNI_SU32: Int = 15
+const ID_PTR_UNI_SF32: Int = 16
+const ID_PTR_UNI_U32: Int = 17
+const ID_PTR_UNI_F32: Int = 18
+const ID_ARR64_U32: Int = 19
+const ID_PTR_WG_ARR: Int = 20
+const ID_PTR_WG_U32: Int = 21
+const ID_PTR_FN_U32: Int = 22
+const ID_PTR_FN_F32: Int = 23
+const ID_GL_ID: Int = 24
+const ID_BUF_VAR: Int = 25
+const ID_SH_A: Int = 26
+const ID_SH_B: Int = 27
+const ID_U32_0: Int = 28
+const ID_U32_1: Int = 29
+const ID_U32_2: Int = 30
+const ID_U32_3: Int = 31
+const ID_U32_7: Int = 32
+const ID_U32_8: Int = 33
+const ID_U32_32: Int = 34
+const ID_U32_64: Int = 35
+const ID_U32_128: Int = 36
+const ID_U32_129: Int = 37
+const ID_U32_BAR_SEM: Int = 38
+const ID_I32_0: Int = 39
+const ID_I32_1: Int = 40
+const ID_I32_2: Int = 41
+const ID_I32_7: Int = 42
+const ID_I32_8: Int = 43
+const ID_I32_128: Int = 44
+const ID_F32_0: Int = 45
+const ID_F32_2_5: Int = 46
+
+# SPIR-V 1.0 opcodes
+const OP_CAPABILITY: Int = 17
+const OP_MEMORY_MODEL: Int = 14
+const OP_ENTRY_POINT: Int = 15
+const OP_EXECUTION_MODE: Int = 16
+const OP_DECORATE: Int = 71
+const OP_MEMBER_DECORATE: Int = 72
+const OP_TYPE_VOID: Int = 19
+const OP_TYPE_BOOL: Int = 20
+const OP_TYPE_INT: Int = 21
+const OP_TYPE_FLOAT: Int = 22
+const OP_TYPE_VECTOR: Int = 23
+const OP_TYPE_ARRAY: Int = 28
+const OP_TYPE_RUNTIME_ARRAY: Int = 29
+const OP_TYPE_STRUCT: Int = 30
+const OP_TYPE_POINTER: Int = 32
+const OP_TYPE_FUNCTION: Int = 33
+const OP_CONSTANT: Int = 43
+const OP_VARIABLE: Int = 59
+const OP_FUNCTION: Int = 54
+const OP_FUNCTION_END: Int = 56
+const OP_LABEL: Int = 248
+const OP_LOAD: Int = 61
+const OP_STORE: Int = 62
+const OP_ACCESS_CHAIN: Int = 65
+const OP_SNEGATE: Int = 126
+const OP_IADD: Int = 128
+const OP_FADD: Int = 129
+const OP_ISUB: Int = 130
+const OP_IMUL: Int = 132
+const OP_FMUL: Int = 133
+const OP_BITCAST: Int = 124
+const OP_LOGICAL_OR: Int = 166
+const OP_LOGICAL_AND: Int = 167
+const OP_LOGICAL_NOT: Int = 168
+const OP_SELECT: Int = 169
+const OP_IEQUAL: Int = 170
+const OP_UGT: Int = 172
+const OP_SGT: Int = 173
+const OP_UGE: Int = 174
+const OP_ULT: Int = 176
+const OP_SLT: Int = 177
+const OP_ULE: Int = 178
+const OP_SHR_U: Int = 194
+const OP_SHL: Int = 196
+const OP_BIT_XOR: Int = 198
+const OP_BIT_AND: Int = 199
+const OP_CONTROL_BARRIER: Int = 224
+const OP_LOOP_MERGE: Int = 246
+const OP_SELECTION_MERGE: Int = 247
+const OP_BRANCH: Int = 249
+const OP_BRANCH_COND: Int = 250
+const OP_RETURN: Int = 253
+
+type SpvBody(words: List[Int], next_id: Int)
+
+fn body_new() -> SpvBody {
+  SpvBody([], 50)
+}
+
+fn emit(b: SpvBody, opcode: Int, ws: List[Int]) -> SpvBody {
+  SpvBody(List.flatten([b.words, op(opcode, ws)]), b.next_id)
+}
+
+fn alloc(b: SpvBody) -> (SpvBody, Int) {
+  (SpvBody(b.words, b.next_id + 1), b.next_id)
+}
+
+fn emit_res(b: SpvBody, opcode: Int, ty: Int, args: List[Int]) -> (SpvBody, Int) {
+  id = b.next_id
+  ws = List.flatten([[ty, id], args])
+  (SpvBody(List.flatten([b.words, op(opcode, ws)]), id + 1), id)
+}
+
+fn load_u32(b: SpvBody, ptr: Int) -> (SpvBody, Int) {
+  emit_res(b, OP_LOAD, ID_U32, [ptr])
+}
+
+fn load_f32(b: SpvBody, ptr: Int) -> (SpvBody, Int) {
+  emit_res(b, OP_LOAD, ID_F32, [ptr])
+}
+
+fn buf_u32_ptr(b: SpvBody, idx: Int) -> (SpvBody, Int) {
+  emit_res(b, OP_ACCESS_CHAIN, ID_PTR_UNI_U32, [ID_BUF_VAR, ID_U32_0, idx])
+}
+
+fn buf_f32_ptr(b: SpvBody, idx: Int) -> (SpvBody, Int) {
+  emit_res(b, OP_ACCESS_CHAIN, ID_PTR_UNI_F32, [ID_BUF_VAR, ID_U32_0, idx])
+}
+
+fn sh_ptr(b: SpvBody, sh_var: Int, idx: Int) -> (SpvBody, Int) {
+  emit_res(b, OP_ACCESS_CHAIN, ID_PTR_WG_U32, [sh_var, idx])
+}
+
+fn wg_barrier(b: SpvBody) -> SpvBody {
+  # Execution=Workgroup(2), Memory=Workgroup(2), Semantics=AcquireRelease|WorkgroupMemory(0x108)
+  emit(b, OP_CONTROL_BARRIER, [ID_U32_2, ID_U32_2, ID_U32_BAR_SEM])
+}
+
+fn build_module(is_float: Bool, wg_count: Int, body: SpvBody) -> Bytes {
+  rt_ty = if is_float { ID_RT_ARR_F32 } else { ID_RT_ARR_U32 }
+  st_ty = if is_float { ID_STRUCT_F32 } else { ID_STRUCT_U32 }
+  ptr_uni_st = if is_float { ID_PTR_UNI_SF32 } else { ID_PTR_UNI_SU32 }
+  ptr_uni_elem = if is_float { ID_PTR_UNI_F32 } else { ID_PTR_UNI_U32 }
+  elem_ty = if is_float { ID_F32 } else { ID_U32 }
+
+  # Capabilities, memory model, entry point, execution mode
+  pre = List.flatten(
+    [
+      op(OP_CAPABILITY, [1]),
+      op(OP_MEMORY_MODEL, [0, 1]),
+      op(OP_ENTRY_POINT, List.flatten([[5, ID_MAIN], str_words("main"), [ID_GL_ID]])),
+      op(OP_EXECUTION_MODE, [ID_MAIN, 17, 64, 1, 1]),
+      # Decorations: GlobalInvocationId=28, ArrayStride=6, BufferBlock=3, Offset=35, DescriptorSet=34, Binding=33
+      op(OP_DECORATE, [ID_GL_ID, 11, 28]),
+      op(OP_DECORATE, [rt_ty, 6, 4]),
+      op(OP_DECORATE, [st_ty, 3]),
+      op(OP_MEMBER_DECORATE, [st_ty, 0, 35, 0]),
+      op(OP_DECORATE, [ID_BUF_VAR, 34, 0]),
+      op(OP_DECORATE, [ID_BUF_VAR, 33, 0]),
+    ],
+  )
+
+  wg_types = if wg_count > 0 {
+    List.flatten(
+      [
+        op(OP_TYPE_ARRAY, [ID_ARR64_U32, ID_U32, ID_U32_64]),
+        op(OP_TYPE_POINTER, [ID_PTR_WG_ARR, 4, ID_ARR64_U32]),
+        op(OP_TYPE_POINTER, [ID_PTR_WG_U32, 4, ID_U32]),
+      ],
+    )
+  } else {
+    []
+  }
+
+  wg_vars = if wg_count == 1 {
+    op(OP_VARIABLE, [ID_PTR_WG_ARR, ID_SH_A, 4])
+  } else if wg_count == 2 {
+    List.flatten(
+      [op(OP_VARIABLE, [ID_PTR_WG_ARR, ID_SH_A, 4]), op(OP_VARIABLE, [ID_PTR_WG_ARR, ID_SH_B, 4])],
+    )
+  } else {
+    []
+  }
+
+  types_consts_vars = List.flatten(
+    [
+      op(OP_TYPE_VOID, [ID_VOID]),
+      op(OP_TYPE_FUNCTION, [ID_FN_VOID, ID_VOID]),
+      op(OP_TYPE_BOOL, [ID_BOOL]),
+      op(OP_TYPE_INT, [ID_U32, 32, 0]),
+      op(OP_TYPE_INT, [ID_I32, 32, 1]),
+      op(OP_TYPE_FLOAT, [ID_F32, 32]),
+      op(OP_TYPE_VECTOR, [ID_V3U32, ID_U32, 3]),
+      op(OP_TYPE_POINTER, [ID_PTR_IN_V3U32, 1, ID_V3U32]),
+      op(OP_TYPE_POINTER, [ID_PTR_IN_U32, 1, ID_U32]),
+      op(OP_TYPE_RUNTIME_ARRAY, [rt_ty, elem_ty]),
+      op(OP_TYPE_STRUCT, [st_ty, rt_ty]),
+      op(OP_TYPE_POINTER, [ptr_uni_st, 2, st_ty]),
+      op(OP_TYPE_POINTER, [ptr_uni_elem, 2, elem_ty]),
+      op(OP_TYPE_POINTER, [ID_PTR_FN_U32, 7, ID_U32]),
+      op(OP_TYPE_POINTER, [ID_PTR_FN_F32, 7, ID_F32]),
+      op(OP_CONSTANT, [ID_U32, ID_U32_0, 0]),
+      op(OP_CONSTANT, [ID_U32, ID_U32_1, 1]),
+      op(OP_CONSTANT, [ID_U32, ID_U32_2, 2]),
+      op(OP_CONSTANT, [ID_U32, ID_U32_3, 3]),
+      op(OP_CONSTANT, [ID_U32, ID_U32_7, 7]),
+      op(OP_CONSTANT, [ID_U32, ID_U32_8, 8]),
+      op(OP_CONSTANT, [ID_U32, ID_U32_32, 32]),
+      op(OP_CONSTANT, [ID_U32, ID_U32_64, 64]),
+      op(OP_CONSTANT, [ID_U32, ID_U32_128, 128]),
+      op(OP_CONSTANT, [ID_U32, ID_U32_129, 129]),
+      op(OP_CONSTANT, [ID_U32, ID_U32_BAR_SEM, 0x108]),
+      op(OP_CONSTANT, [ID_I32, ID_I32_0, 0]),
+      op(OP_CONSTANT, [ID_I32, ID_I32_1, 1]),
+      op(OP_CONSTANT, [ID_I32, ID_I32_2, 2]),
+      op(OP_CONSTANT, [ID_I32, ID_I32_7, 7]),
+      op(OP_CONSTANT, [ID_I32, ID_I32_8, 8]),
+      op(OP_CONSTANT, [ID_I32, ID_I32_128, 128]),
+      op(OP_CONSTANT, [ID_F32, ID_F32_0, 0]),
+      op(OP_CONSTANT, [ID_F32, ID_F32_2_5, f32_bits_from_quarter(10)]),
+      wg_types,
+      op(OP_VARIABLE, [ID_PTR_IN_V3U32, ID_GL_ID, 1]),
+      op(OP_VARIABLE, [ptr_uni_st, ID_BUF_VAR, 2]),
+      wg_vars,
+    ],
+  )
+
+  fn_hdr = List.flatten([op(OP_FUNCTION, [ID_VOID, ID_MAIN, 0, ID_FN_VOID]), op(OP_LABEL, [49])])
+  fn_end = List.flatten([op(OP_RETURN, []), op(OP_FUNCTION_END, [])])
+  header = [u32(0x0723, 0x0203), u32(0x0001, 0x0000), 0, body.next_id, 0]
+  u32s_le(List.flatten([header, pre, types_consts_vars, fn_hdr, body.words, fn_end]))
+}
+
+fn load_tid(b: SpvBody) -> (SpvBody, Int) {
+  (b1, px) = emit_res(b, OP_ACCESS_CHAIN, ID_PTR_IN_U32, [ID_GL_ID, ID_U32_0])
+  load_u32(b1, px)
+}
+
+fn emit_saxpy() -> Bytes {
+  b0 = body_new()
+  (b1, i) = load_tid(b0)
+  (b2, iy) = emit_res(b1, OP_IADD, ID_U32, [i, ID_U32_64])
+  (b3, io) = emit_res(b2, OP_IADD, ID_U32, [i, ID_U32_128])
+  (b4, px) = buf_f32_ptr(b3, i)
+  (b5, py) = buf_f32_ptr(b4, iy)
+  (b6, po) = buf_f32_ptr(b5, io)
+  (b7, x) = load_f32(b6, px)
+  (b8, y) = load_f32(b7, py)
+  (b9, prod) = emit_res(b8, OP_FMUL, ID_F32, [ID_F32_2_5, x])
+  (b10, sum) = emit_res(b9, OP_FADD, ID_F32, [prod, y])
+  b11 = emit(b10, OP_STORE, [po, sum])
+  build_module(True, 0, b11)
+}
+
+fn emit_matmul() -> Bytes {
+  b0 = body_new()
+  (b1, v_sum) = emit_res(b0, OP_VARIABLE, ID_PTR_FN_F32, [7])
+  (b2, v_m) = emit_res(b1, OP_VARIABLE, ID_PTR_FN_U32, [7])
+  (b3, idx) = load_tid(b2)
+  (b4, r) = emit_res(b3, OP_SHR_U, ID_U32, [idx, ID_U32_3])
+  (b5, c) = emit_res(b4, OP_BIT_AND, ID_U32, [idx, ID_U32_7])
+  (b6, r8) = emit_res(b5, OP_IMUL, ID_U32, [r, ID_U32_8])
+  b7 = b6 |> emit(OP_STORE, [v_sum, ID_F32_0]) |> emit(OP_STORE, [v_m, ID_U32_0])
+  (b8, lbl_hdr) = alloc(b7)
+  (b9, lbl_body) = alloc(b8)
+  (b10, lbl_cont) = alloc(b9)
+  (b11, lbl_end) = alloc(b10)
+  b12 = b11 |> emit(OP_BRANCH, [lbl_hdr]) |> emit(OP_LABEL, [lbl_hdr])
+  (b13, m) = load_u32(b12, v_m)
+  (b14, cond) = emit_res(b13, OP_ULT, ID_BOOL, [m, ID_U32_8])
+  b15 = b14
+    |> emit(OP_LOOP_MERGE, [lbl_end, lbl_cont, 0])
+    |> emit(OP_BRANCH_COND, [cond, lbl_body, lbl_end])
+    |> emit(OP_LABEL, [lbl_body])
+  (b16, ia) = emit_res(b15, OP_IADD, ID_U32, [r8, m])
+  (b17, m8) = emit_res(b16, OP_IMUL, ID_U32, [m, ID_U32_8])
+  (b18, ib0) = emit_res(b17, OP_IADD, ID_U32, [m8, c])
+  (b19, ib) = emit_res(b18, OP_IADD, ID_U32, [ib0, ID_U32_64])
+  (b20, pa) = buf_f32_ptr(b19, ia)
+  (b21, pb) = buf_f32_ptr(b20, ib)
+  (b22, va) = load_f32(b21, pa)
+  (b23, vb) = load_f32(b22, pb)
+  (b24, pr) = emit_res(b23, OP_FMUL, ID_F32, [va, vb])
+  (b25, cur) = load_f32(b24, v_sum)
+  (b26, nxt) = emit_res(b25, OP_FADD, ID_F32, [cur, pr])
+  b27 = b26
+    |> emit(OP_STORE, [v_sum, nxt])
+    |> emit(OP_BRANCH, [lbl_cont])
+    |> emit(OP_LABEL, [lbl_cont])
+  (b28, m1) = emit_res(b27, OP_IADD, ID_U32, [m, ID_U32_1])
+  b29 = b28
+    |> emit(OP_STORE, [v_m, m1])
+    |> emit(OP_BRANCH, [lbl_hdr])
+    |> emit(OP_LABEL, [lbl_end])
+  (b30, fin) = load_f32(b29, v_sum)
+  (b31, io) = emit_res(b30, OP_IADD, ID_U32, [idx, ID_U32_128])
+  (b32, po) = buf_f32_ptr(b31, io)
+  b33 = emit(b32, OP_STORE, [po, fin])
+  build_module(True, 0, b33)
+}
+
+fn emit_reduce() -> Bytes {
+  b0 = body_new()
+  (b1, v_s) = emit_res(b0, OP_VARIABLE, ID_PTR_FN_U32, [7])
+  (b2, v_slot) = emit_res(b1, OP_VARIABLE, ID_PTR_FN_U32, [7])
+  (b3, t) = load_tid(b2)
+  (b4, pin) = buf_u32_ptr(b3, t)
+  (b5, val0) = load_u32(b4, pin)
+  (b6, pt) = sh_ptr(b5, ID_SH_A, t)
+  b7 = b6
+    |> emit(OP_STORE, [pt, val0])
+    |> wg_barrier()
+    |> emit(OP_STORE, [v_s, ID_U32_32])
+    |> emit(OP_STORE, [v_slot, ID_U32_129])
+  (b8, l_hdr) = alloc(b7)
+  (b9, l_body) = alloc(b8)
+  (b10, l_then) = alloc(b9)
+  (b11, l_sync) = alloc(b10)
+  (b12, l_snap) = alloc(b11)
+  (b13, l_after_snap) = alloc(b12)
+  (b14, l_cont) = alloc(b13)
+  (b15, l_end) = alloc(b14)
+  (b16, l_fin) = alloc(b15)
+  (b17, l_done) = alloc(b16)
+  (b18, c_t0_entry) = emit_res(b17, OP_IEQUAL, ID_BOOL, [t, ID_U32_0])
+  b19 = b18 |> emit(OP_BRANCH, [l_hdr]) |> emit(OP_LABEL, [l_hdr])
+  (b20, s) = load_u32(b19, v_s)
+  (b21, c_loop) = emit_res(b20, OP_UGT, ID_BOOL, [s, ID_U32_0])
+  b22 = b21
+    |> emit(OP_LOOP_MERGE, [l_end, l_cont, 0])
+    |> emit(OP_BRANCH_COND, [c_loop, l_body, l_end])
+    |> emit(OP_LABEL, [l_body])
+  (b23, c_act) = emit_res(b22, OP_ULT, ID_BOOL, [t, s])
+  b24 = b23
+    |> emit(OP_SELECTION_MERGE, [l_sync, 0])
+    |> emit(OP_BRANCH_COND, [c_act, l_then, l_sync])
+    |> emit(OP_LABEL, [l_then])
+  (b25, ti) = emit_res(b24, OP_IADD, ID_U32, [t, s])
+  (b26, pti) = sh_ptr(b25, ID_SH_A, ti)
+  (b27, a) = load_u32(b26, pt)
+  (b28, bval) = load_u32(b27, pti)
+  (b29, ab) = emit_res(b28, OP_IADD, ID_U32, [a, bval])
+  b30 = b29
+    |> emit(OP_STORE, [pt, ab])
+    |> emit(OP_BRANCH, [l_sync])
+    |> emit(OP_LABEL, [l_sync])
+    |> wg_barrier()
+    |> emit(OP_SELECTION_MERGE, [l_after_snap, 0])
+    |> emit(OP_BRANCH_COND, [c_t0_entry, l_snap, l_after_snap])
+    |> emit(OP_LABEL, [l_snap])
+  (b31, p0) = sh_ptr(b30, ID_SH_A, ID_U32_0)
+  (b32, v0) = load_u32(b31, p0)
+  (b33, slot) = load_u32(b32, v_slot)
+  (b34, pslot) = buf_u32_ptr(b33, slot)
+  b35 = b34
+    |> emit(OP_STORE, [pslot, v0])
+    |> emit(OP_BRANCH, [l_after_snap])
+    |> emit(OP_LABEL, [l_after_snap])
+    |> emit(OP_BRANCH, [l_cont])
+    |> emit(OP_LABEL, [l_cont])
+  (b36, sl0) = load_u32(b35, v_slot)
+  (b37, sl1) = emit_res(b36, OP_IADD, ID_U32, [sl0, ID_U32_1])
+  (b38, s1) = emit_res(b37, OP_SHR_U, ID_U32, [s, ID_U32_1])
+  b39 = b38
+    |> emit(OP_STORE, [v_slot, sl1])
+    |> emit(OP_STORE, [v_s, s1])
+    |> emit(OP_BRANCH, [l_hdr])
+    |> emit(OP_LABEL, [l_end])
+    |> emit(OP_SELECTION_MERGE, [l_done, 0])
+    |> emit(OP_BRANCH_COND, [c_t0_entry, l_fin, l_done])
+    |> emit(OP_LABEL, [l_fin])
+  (b40, pf0) = sh_ptr(b39, ID_SH_A, ID_U32_0)
+  (b41, vf0) = load_u32(b40, pf0)
+  (b42, pout) = buf_u32_ptr(b41, ID_U32_128)
+  b43 = b42
+    |> emit(OP_STORE, [pout, vf0])
+    |> emit(OP_BRANCH, [l_done])
+    |> emit(OP_LABEL, [l_done])
+  build_module(False, 1, b43)
+}
+
+fn emit_scan() -> Bytes {
+  b0 = body_new()
+  (b1, v_off) = emit_res(b0, OP_VARIABLE, ID_PTR_FN_U32, [7])
+  (b2, v_val) = emit_res(b1, OP_VARIABLE, ID_PTR_FN_U32, [7])
+  (b3, t) = load_tid(b2)
+  (b4, pin) = buf_u32_ptr(b3, t)
+  (b5, x0) = load_u32(b4, pin)
+  (b6, pa) = sh_ptr(b5, ID_SH_A, t)
+  (b7, pb) = sh_ptr(b6, ID_SH_B, t)
+  b8 = b7 |> emit(OP_STORE, [pa, x0]) |> wg_barrier() |> emit(OP_STORE, [v_off, ID_U32_1])
+  (b9, l_hdr) = alloc(b8)
+  (b10, l_body) = alloc(b9)
+  (b11, l_add) = alloc(b10)
+  (b12, l_st) = alloc(b11)
+  (b13, l_cont) = alloc(b12)
+  (b14, l_end) = alloc(b13)
+  b15 = b14 |> emit(OP_BRANCH, [l_hdr]) |> emit(OP_LABEL, [l_hdr])
+  (b16, off) = load_u32(b15, v_off)
+  (b17, c_loop) = emit_res(b16, OP_ULT, ID_BOOL, [off, ID_U32_64])
+  b18 = b17
+    |> emit(OP_LOOP_MERGE, [l_end, l_cont, 0])
+    |> emit(OP_BRANCH_COND, [c_loop, l_body, l_end])
+    |> emit(OP_LABEL, [l_body])
+  (b19, cur_a) = load_u32(b18, pa)
+  b20 = emit(b19, OP_STORE, [v_val, cur_a])
+  (b21, c_ge) = emit_res(b20, OP_UGE, ID_BOOL, [t, off])
+  b22 = b21
+    |> emit(OP_SELECTION_MERGE, [l_st, 0])
+    |> emit(OP_BRANCH_COND, [c_ge, l_add, l_st])
+    |> emit(OP_LABEL, [l_add])
+  (b23, prev_i) = emit_res(b22, OP_ISUB, ID_U32, [t, off])
+  (b24, p_prev) = sh_ptr(b23, ID_SH_A, prev_i)
+  (b25, v_prev) = load_u32(b24, p_prev)
+  (b26, v_sum) = emit_res(b25, OP_IADD, ID_U32, [cur_a, v_prev])
+  b27 = b26
+    |> emit(OP_STORE, [v_val, v_sum])
+    |> emit(OP_BRANCH, [l_st])
+    |> emit(OP_LABEL, [l_st])
+  (b28, v_wr) = load_u32(b27, v_val)
+  b29 = b28 |> emit(OP_STORE, [pb, v_wr]) |> wg_barrier()
+  (b30, v_cp) = load_u32(b29, pb)
+  b31 = b30
+    |> emit(OP_STORE, [pa, v_cp])
+    |> wg_barrier()
+    |> emit(OP_BRANCH, [l_cont])
+    |> emit(OP_LABEL, [l_cont])
+  (b32, off1) = emit_res(b31, OP_SHL, ID_U32, [off, ID_U32_1])
+  b33 = b32
+    |> emit(OP_STORE, [v_off, off1])
+    |> emit(OP_BRANCH, [l_hdr])
+    |> emit(OP_LABEL, [l_end])
+  (b34, fin) = load_u32(b33, pa)
+  (b35, io) = emit_res(b34, OP_IADD, ID_U32, [t, ID_U32_128])
+  (b36, po) = buf_u32_ptr(b35, io)
+  b37 = emit(b36, OP_STORE, [po, fin])
+  build_module(False, 2, b37)
+}
+
+fn clamp_0_7(b: SpvBody, v: Int) -> (SpvBody, Int) {
+  (b1, lt0) = emit_res(b, OP_SLT, ID_BOOL, [v, ID_I32_0])
+  (b2, c0) = emit_res(b1, OP_SELECT, ID_I32, [lt0, ID_I32_0, v])
+  (b3, gt7) = emit_res(b2, OP_SGT, ID_BOOL, [c0, ID_I32_7])
+  emit_res(b3, OP_SELECT, ID_I32, [gt7, ID_I32_7, c0])
+}
+
+fn load_sobel_px(b: SpvBody, cx: Int, cy: Int) -> (SpvBody, Int) {
+  (b1, row) = emit_res(b, OP_IMUL, ID_I32, [cy, ID_I32_8])
+  (b2, idx) = emit_res(b1, OP_IADD, ID_I32, [row, cx])
+  (b3, p) = buf_u32_ptr(b2, idx)
+  (b4, u) = load_u32(b3, p)
+  emit_res(b4, OP_BITCAST, ID_I32, [u])
+}
+
+fn abs_i32(b: SpvBody, v: Int) -> (SpvBody, Int) {
+  (b1, lt) = emit_res(b, OP_SLT, ID_BOOL, [v, ID_I32_0])
+  (b2, neg) = emit_res(b1, OP_SNEGATE, ID_I32, [v])
+  emit_res(b2, OP_SELECT, ID_I32, [lt, neg, v])
+}
+
+fn emit_sobel() -> Bytes {
+  b0 = body_new()
+  (b1, idx_u) = load_tid(b0)
+  (b2, idx) = emit_res(b1, OP_BITCAST, ID_I32, [idx_u])
+  (b3, x) = emit_res(b2, OP_BIT_AND, ID_I32, [idx, ID_I32_7])
+  (b4, y_u) = emit_res(b3, OP_SHR_U, ID_U32, [idx_u, ID_U32_3])
+  (b5, y) = emit_res(b4, OP_BITCAST, ID_I32, [y_u])
+  (b6, xm1_raw) = emit_res(b5, OP_ISUB, ID_I32, [x, ID_I32_1])
+  (b7, xp1_raw) = emit_res(b6, OP_IADD, ID_I32, [x, ID_I32_1])
+  (b8, ym1_raw) = emit_res(b7, OP_ISUB, ID_I32, [y, ID_I32_1])
+  (b9, yp1_raw) = emit_res(b8, OP_IADD, ID_I32, [y, ID_I32_1])
+  (b10, xm1) = clamp_0_7(b9, xm1_raw)
+  (b11, xp1) = clamp_0_7(b10, xp1_raw)
+  (b12, ym1) = clamp_0_7(b11, ym1_raw)
+  (b13, yp1) = clamp_0_7(b12, yp1_raw)
+  (b14, p00) = load_sobel_px(b13, xm1, ym1)
+  (b15, p01) = load_sobel_px(b14, x, ym1)
+  (b16, p02) = load_sobel_px(b15, xp1, ym1)
+  (b17, p10) = load_sobel_px(b16, xm1, y)
+  (b18, p12) = load_sobel_px(b17, xp1, y)
+  (b19, p20) = load_sobel_px(b18, xm1, yp1)
+  (b20, p21) = load_sobel_px(b19, x, yp1)
+  (b21, p22) = load_sobel_px(b20, xp1, yp1)
+  # gx = (p02 - p00) + 2*(p12 - p10) + (p22 - p20)
+  (b22, dx0) = emit_res(b21, OP_ISUB, ID_I32, [p02, p00])
+  (b23, dx1a) = emit_res(b22, OP_ISUB, ID_I32, [p12, p10])
+  (b24, dx1) = emit_res(b23, OP_IMUL, ID_I32, [dx1a, ID_I32_2])
+  (b25, dx2) = emit_res(b24, OP_ISUB, ID_I32, [p22, p20])
+  (b26, gx0) = emit_res(b25, OP_IADD, ID_I32, [dx0, dx1])
+  (b27, gx) = emit_res(b26, OP_IADD, ID_I32, [gx0, dx2])
+  (b28, agx) = abs_i32(b27, gx)
+  # gy = (p20 - p00) + 2*(p21 - p01) + (p22 - p02)
+  (b29, dy0) = emit_res(b28, OP_ISUB, ID_I32, [p20, p00])
+  (b30, dy1a) = emit_res(b29, OP_ISUB, ID_I32, [p21, p01])
+  (b31, dy1) = emit_res(b30, OP_IMUL, ID_I32, [dy1a, ID_I32_2])
+  (b32, dy2) = emit_res(b31, OP_ISUB, ID_I32, [p22, p02])
+  (b33, gy0) = emit_res(b32, OP_IADD, ID_I32, [dy0, dy1])
+  (b34, gy) = emit_res(b33, OP_IADD, ID_I32, [gy0, dy2])
+  (b35, agy) = abs_i32(b34, gy)
+  (b36, mag_i) = emit_res(b35, OP_IADD, ID_I32, [agx, agy])
+  (b37, mag_u) = emit_res(b36, OP_BITCAST, ID_U32, [mag_i])
+  (b38, io) = emit_res(b37, OP_IADD, ID_I32, [idx, ID_I32_128])
+  (b39, po) = buf_u32_ptr(b38, io)
+  b40 = emit(b39, OP_STORE, [po, mag_u])
+  build_module(False, 0, b40)
+}
+
+fn emit_bitonic() -> Bytes {
+  b0 = body_new()
+  (b1, v_k) = emit_res(b0, OP_VARIABLE, ID_PTR_FN_U32, [7])
+  (b2, v_j) = emit_res(b1, OP_VARIABLE, ID_PTR_FN_U32, [7])
+  (b3, t) = load_tid(b2)
+  (b4, pin) = buf_u32_ptr(b3, t)
+  (b5, x0) = load_u32(b4, pin)
+  (b6, pt) = sh_ptr(b5, ID_SH_A, t)
+  b7 = b6 |> emit(OP_STORE, [pt, x0]) |> wg_barrier() |> emit(OP_STORE, [v_k, ID_U32_2])
+  (b8, lk_hdr) = alloc(b7)
+  (b9, lk_body) = alloc(b8)
+  (b10, lj_hdr) = alloc(b9)
+  (b11, lj_body) = alloc(b10)
+  (b12, l_cmp) = alloc(b11)
+  (b13, l_swp) = alloc(b12)
+  (b14, l_after_cmp) = alloc(b13)
+  (b15, l_sync) = alloc(b14)
+  (b16, lj_cont) = alloc(b15)
+  (b17, lj_end) = alloc(b16)
+  (b18, lk_cont) = alloc(b17)
+  (b19, lk_end) = alloc(b18)
+
+  b20 = b19 |> emit(OP_BRANCH, [lk_hdr]) |> emit(OP_LABEL, [lk_hdr])
+  (b21, k) = load_u32(b20, v_k)
+  (b22, ck) = emit_res(b21, OP_ULE, ID_BOOL, [k, ID_U32_64])
+  b23 = b22
+    |> emit(OP_LOOP_MERGE, [lk_end, lk_cont, 0])
+    |> emit(OP_BRANCH_COND, [ck, lk_body, lk_end])
+    |> emit(OP_LABEL, [lk_body])
+  (b24, j0) = emit_res(b23, OP_SHR_U, ID_U32, [k, ID_U32_1])
+  b25 = b24 |> emit(OP_STORE, [v_j, j0]) |> emit(OP_BRANCH, [lj_hdr]) |> emit(OP_LABEL, [lj_hdr])
+  (b26, j) = load_u32(b25, v_j)
+  (b27, cj) = emit_res(b26, OP_UGT, ID_BOOL, [j, ID_U32_0])
+  b28 = b27
+    |> emit(OP_LOOP_MERGE, [lj_end, lj_cont, 0])
+    |> emit(OP_BRANCH_COND, [cj, lj_body, lj_end])
+    |> emit(OP_LABEL, [lj_body])
+  (b29, ixj) = emit_res(b28, OP_BIT_XOR, ID_U32, [t, j])
+  (b30, c_gt) = emit_res(b29, OP_UGT, ID_BOOL, [ixj, t])
+  b31 = b30
+    |> emit(OP_SELECTION_MERGE, [l_sync, 0])
+    |> emit(OP_BRANCH_COND, [c_gt, l_cmp, l_sync])
+    |> emit(OP_LABEL, [l_cmp])
+  (b32, tk) = emit_res(b31, OP_BIT_AND, ID_U32, [t, k])
+  (b33, asc) = emit_res(b32, OP_IEQUAL, ID_BOOL, [tk, ID_U32_0])
+  (b34, desc) = emit_res(b33, OP_LOGICAL_NOT, ID_BOOL, [asc])
+  (b35, pix) = sh_ptr(b34, ID_SH_A, ixj)
+  (b36, a) = load_u32(b35, pt)
+  (b37, bval) = load_u32(b36, pix)
+  (b38, a_gt_b) = emit_res(b37, OP_UGT, ID_BOOL, [a, bval])
+  (b39, a_lt_b) = emit_res(b38, OP_ULT, ID_BOOL, [a, bval])
+  (b40, s1) = emit_res(b39, OP_LOGICAL_AND, ID_BOOL, [asc, a_gt_b])
+  (b41, s2) = emit_res(b40, OP_LOGICAL_AND, ID_BOOL, [desc, a_lt_b])
+  (b42, do_sw) = emit_res(b41, OP_LOGICAL_OR, ID_BOOL, [s1, s2])
+  b43 = b42
+    |> emit(OP_SELECTION_MERGE, [l_after_cmp, 0])
+    |> emit(OP_BRANCH_COND, [do_sw, l_swp, l_after_cmp])
+    |> emit(OP_LABEL, [l_swp])
+    |> emit(OP_STORE, [pt, bval])
+    |> emit(OP_STORE, [pix, a])
+    |> emit(OP_BRANCH, [l_after_cmp])
+    |> emit(OP_LABEL, [l_after_cmp])
+    |> emit(OP_BRANCH, [l_sync])
+    |> emit(OP_LABEL, [l_sync])
+    |> wg_barrier()
+    |> emit(OP_BRANCH, [lj_cont])
+    |> emit(OP_LABEL, [lj_cont])
+  (b44, j_nxt) = emit_res(b43, OP_SHR_U, ID_U32, [j, ID_U32_1])
+  b45 = b44
+    |> emit(OP_STORE, [v_j, j_nxt])
+    |> emit(OP_BRANCH, [lj_hdr])
+    |> emit(OP_LABEL, [lj_end])
+    |> emit(OP_BRANCH, [lk_cont])
+    |> emit(OP_LABEL, [lk_cont])
+  (b46, k_nxt) = emit_res(b45, OP_SHL, ID_U32, [k, ID_U32_1])
+  b47 = b46
+    |> emit(OP_STORE, [v_k, k_nxt])
+    |> emit(OP_BRANCH, [lk_hdr])
+    |> emit(OP_LABEL, [lk_end])
+  (b48, fin) = load_u32(b47, pt)
+  (b49, io) = emit_res(b48, OP_IADD, ID_U32, [t, ID_U32_128])
+  (b50, po) = buf_u32_ptr(b49, io)
+  b51 = emit(b50, OP_STORE, [po, fin])
+  build_module(False, 1, b51)
+}
+
+pub fn emit_spirv(k: KernelId) -> Bytes {
+  k match {
+    SaxpyF32       -> emit_saxpy()
+    Matmul8x8F32   -> emit_matmul()
+    ReduceSumU32   -> emit_reduce()
+    PrefixScanU32  -> emit_scan()
+    Conv2dSobelU32 -> emit_sobel()
+    BitonicSortU32 -> emit_bitonic()
+  }
+}

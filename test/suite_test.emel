@@ -1,0 +1,131 @@
+# Pure-Emela test suite covering CPU reference oracles, SPIR-V 1.0 binary headers,
+# and structural binary invariants across all 13 emitted GPU backends.
+
+import Cabi.Asm.{read_u32_le, u32}
+import Cabi.Linker.{verify_elf64_invariants, verify_macho_invariants, verify_pe32_invariants}
+import EmitCuda.{emit_windows_x64_cuda}
+import EmitD3d11.{emit_windows_x64_d3d11}
+import EmitGlCompute.{emit_linux_x64_egl_compute}
+import EmitGlShader.{
+  emit_linux_x64_egl_shader,
+  emit_macos_arm64_cgl_shader,
+  emit_macos_x64_cgl_shader,
+}
+import EmitMetal.{emit_macos_arm64_metal}
+import EmitOpencl.{emit_linux_x64_opencl, emit_macos_arm64_opencl, emit_windows_x64_opencl}
+import EmitVulkan.{emit_linux_x64_vulkan_compute, emit_windows_x64_vulkan_compute}
+import Kernels.{emit_cuda_ptx, emit_glsl_compute, emit_hlsl_cs50, emit_metal_msl, emit_opencl_c}
+import Oracle.{
+  BitonicSortU32,
+  Conv2dSobelU32,
+  Mandelbrot,
+  Matmul8x8F32,
+  PrefixScanU32,
+  ReduceSumU32,
+  SaxpyF32,
+  all_kernels,
+  f32_bits_from_quarter,
+  kernel_expected_words,
+  kernel_init_bytes,
+}
+import Shaders.{fragment_shader_410, vertex_shader_410}
+import Spirv.{emit_spirv}
+import Std.Bytes.{Bytes}
+
+fn is_sorted_asc(xs: List[Int]) -> Bool {
+  xs match {
+    []          -> True
+    [_]         -> True
+    [a, b, ..r] -> a <= b && is_sorted_asc([b, ..r])
+  }
+}
+
+@test
+fn f32_quarter_encoder_exact_ieee754() {
+  assert f32_bits_from_quarter(0) == 0
+  assert f32_bits_from_quarter(1) == u32(0x3E80, 0x0000)
+  assert f32_bits_from_quarter(-1) == u32(0xBE80, 0x0000)
+  assert f32_bits_from_quarter(2) == u32(0x3F00, 0x0000)
+  assert f32_bits_from_quarter(10) == u32(0x4020, 0x0000)
+  assert f32_bits_from_quarter(69) == u32(0x418A, 0x0000)
+}
+
+@test
+fn all_six_cpu_oracles_match_known_values() {
+  sax = kernel_expected_words(SaxpyF32)
+  assert List.length(sax) == 64
+  assert (List.get(sax, 0) |> Option.or(0)) == f32_bits_from_quarter(69)
+  assert (List.get(sax, 63) |> Option.or(0)) == f32_bits_from_quarter(4 * 63 + 69)
+
+  mm = kernel_expected_words(Matmul8x8F32)
+  assert List.length(mm) == 64
+
+  red = kernel_expected_words(ReduceSumU32)
+  assert List.length(red) == 7
+  assert (List.get(red, 0) |> Option.or(0)) == 89440
+  assert (List.get(red, 6) |> Option.or(0)) == 89440
+
+  sc = kernel_expected_words(PrefixScanU32)
+  assert List.length(sc) == 64
+  assert (List.get(sc, 0) |> Option.or(0)) == 1
+  assert (List.get(sc, 63) |> Option.or(0)) == 253
+
+  sob = kernel_expected_words(Conv2dSobelU32)
+  assert List.length(sob) == 64
+  assert (List.get(sob, 0) |> Option.or(-1)) == 0
+  assert (List.get(sob, 27) |> Option.or(-1)) == 0
+
+  srt = kernel_expected_words(BitonicSortU32)
+  assert List.length(srt) == 64
+  assert is_sorted_asc(srt)
+}
+
+@test
+fn all_six_spirv_binaries_have_valid_headers() {
+  List.each(all_kernels(), |k| {
+    spv = emit_spirv(k)
+    sz = Bytes.size(spv)
+    assert sz >= 20
+    assert sz % 4 == 0
+    assert read_u32_le(spv, 0) == u32(0x0723, 0x0203)
+    assert read_u32_le(spv, 4) == u32(0x0001, 0x0000)
+    assert read_u32_le(spv, 12) > 50
+    assert Bytes.size(kernel_init_bytes(k)) == 1024
+  })
+}
+
+@test
+fn all_thirteen_gpu_backends_pass_container_verifiers() {
+  vs = vertex_shader_410()
+  fs = fragment_shader_410(Mandelbrot)
+  init = kernel_init_bytes(SaxpyF32)
+  spv = emit_spirv(BitonicSortU32)
+
+  m_sh_a64 = emit_macos_arm64_cgl_shader(vs, fs, 256, 256)
+  verify_macho_invariants(m_sh_a64, True)
+  m_sh_x64 = emit_macos_x64_cgl_shader(vs, fs, 256, 256)
+  verify_macho_invariants(m_sh_x64, False)
+  l_sh = emit_linux_x64_egl_shader(vs, fs, 256, 256)
+  verify_elf64_invariants(l_sh, False)
+
+  l_glc = emit_linux_x64_egl_compute(emit_glsl_compute(SaxpyF32), init)
+  verify_elf64_invariants(l_glc, False)
+  m_ocl = emit_macos_arm64_opencl(emit_opencl_c(SaxpyF32), init)
+  verify_macho_invariants(m_ocl, True)
+  l_ocl = emit_linux_x64_opencl(emit_opencl_c(SaxpyF32), init)
+  verify_elf64_invariants(l_ocl, False)
+  w_ocl0 = emit_windows_x64_opencl(emit_opencl_c(SaxpyF32), init, 0)
+  verify_pe32_invariants(w_ocl0)
+  w_ocl1 = emit_windows_x64_opencl(emit_opencl_c(SaxpyF32), init, 1)
+  verify_pe32_invariants(w_ocl1)
+  m_mtl = emit_macos_arm64_metal(emit_metal_msl(SaxpyF32), init)
+  verify_macho_invariants(m_mtl, True)
+  w_cuda = emit_windows_x64_cuda(emit_cuda_ptx(SaxpyF32), init)
+  verify_pe32_invariants(w_cuda)
+  w_d3d = emit_windows_x64_d3d11(emit_hlsl_cs50(SaxpyF32), init)
+  verify_pe32_invariants(w_d3d)
+  l_vk = emit_linux_x64_vulkan_compute(spv, kernel_init_bytes(BitonicSortU32))
+  verify_elf64_invariants(l_vk, False)
+  w_vk = emit_windows_x64_vulkan_compute(spv, kernel_init_bytes(BitonicSortU32))
+  verify_pe32_invariants(w_vk)
+}

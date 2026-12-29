@@ -1,0 +1,682 @@
+# Pure-Emela OpenCL C compute runners for 3 OS/ISA platforms:
+# - macOS arm64 Mach-O (OpenCL.framework)
+# - Linux x86_64 ELF64 (libOpenCL.so.1)
+# - Windows x86_64 PE32+ (OPENCL.DLL, selectable platform index for RTX 4090 vs Intel Iris Xe)
+
+import AsmUtil.{
+  a64_abort_nz,
+  a64_abort_z64,
+  a64_write_all_fd1,
+  sysv_abort_nz32,
+  sysv_abort_z64,
+  sysv_epilogue,
+  sysv_prologue,
+  sysv_write_all_fd1,
+  win64_dump_u32_hex,
+  win64_fail_nz,
+  win64_fail_z64,
+  win64_puts_ptr,
+}
+import Cabi.Asm.{
+  AsmError,
+  Gp,
+  Rax,
+  Rbp,
+  Rbx,
+  Rcx,
+  Rdi,
+  Rdx,
+  Reg12,
+  Reg13,
+  Reg14,
+  Reg15,
+  Reg8,
+  Reg9,
+  Rsi,
+  Rsp,
+  Sp,
+  a64_add_sp,
+  a64_add_sp_imm,
+  a64_adrp_add,
+  a64_bind,
+  a64_bl_stub,
+  a64_finish,
+  a64_imm32,
+  a64_label,
+  a64_ldp_post_sp,
+  a64_ldr64,
+  a64_mov,
+  a64_new,
+  a64_ret,
+  a64_rodata,
+  a64_stp_pre_sp,
+  a64_str64,
+  a64_sub_sp,
+  bytes_of,
+  cstr_bytes,
+  x64_bind,
+  x64_call_iat,
+  x64_call_lbl,
+  x64_call_stub,
+  x64_check_frame_align,
+  x64_finish,
+  x64_label,
+  x64_lea_disp,
+  x64_lea_rip,
+  x64_mov_imm32,
+  x64_mov_imm64,
+  x64_mov_mr64,
+  x64_mov_rm64,
+  x64_mov_rr,
+  x64_mov_rr32,
+  x64_new,
+  x64_push,
+  x64_rodata,
+  x64_sub_rsp,
+  x64_xor_rr32,
+}
+import Cabi.Linker.{
+  Dll,
+  Dylib,
+  LinkerError,
+  emit_elf64_dynamic,
+  emit_macho_dynamic,
+  emit_pe32_plus,
+  pe32_rdata_rva_for_text,
+  verify_elf64_invariants,
+  verify_macho_invariants,
+  verify_pe32_invariants,
+}
+import Std.Bytes.{Bytes}
+
+pub fn emit_macos_arm64_opencl(cl_src: String, init_1024: Bytes) -> Bytes
+  fails AsmError | LinkerError {
+  if Bytes.size(init_1024) != 1024 {
+    fail LinkerError("BAD_BUF_SIZE", "expected 1024B init buffer")
+  }
+  b0 = a64_new()
+  (b1, c_src) = a64_rodata(b0, cstr_bytes(cl_src))
+  (b2, c_kname) = a64_rodata(b1, cstr_bytes("emela_kernel"))
+  (b3, c_init) = a64_rodata(b2, init_1024)
+  (b4, epi) = a64_label(b3)
+
+  # Stubs: 0=puts, 1=fflush, 2=write
+  # 3=clGetPlatformIDs, 4=clGetDeviceIDs, 5=clGetDeviceInfo, 6=clCreateContext,
+  # 7=clCreateCommandQueue, 8=clCreateProgramWithSource, 9=clBuildProgram,
+  # 10=clCreateKernel, 11=clCreateBuffer, 12=clSetKernelArg, 13=clEnqueueNDRangeKernel,
+  # 14=clEnqueueReadBuffer, 15=clFinish
+  # Stack locals: [sp+0]=arg9, 8=plat, 16=dev, 24=np, 32=err, 40=ctx, 48=q, 56=prog,
+  # 64=kern, 72=buf, 80=src_ptr, 88=gws(64), 96=lws(64), 112..239=dev_name(128), 240..1263=out(1024)
+  b5 = b4
+    |> a64_stp_pre_sp(29, 30, -48)
+    |> a64_mov(Gp(29), Sp)
+    |> a64_str64(19, Sp, 16)
+    |> a64_str64(20, Sp, 24)
+    |> a64_str64(21, Sp, 32)
+    |> a64_str64(22, Sp, 40)
+    |> a64_sub_sp(1280)
+    # clGetPlatformIDs(1, &plat, &np)
+    |> a64_imm32(Gp(0), 1)
+    |> a64_add_sp_imm(Gp(1), 8)
+    |> a64_add_sp_imm(Gp(2), 24)
+    |> a64_bl_stub(3)
+    |> a64_abort_nz(0, 10, epi)
+    # clGetDeviceIDs(plat, CL_DEVICE_TYPE_GPU=4, 1, &dev, &np)
+    |> a64_ldr64(0, Sp, 8)
+    |> a64_imm32(Gp(1), 4)
+    |> a64_imm32(Gp(2), 1)
+    |> a64_add_sp_imm(Gp(3), 16)
+    |> a64_add_sp_imm(Gp(4), 24)
+    |> a64_bl_stub(4)
+    |> a64_abort_nz(0, 11, epi)
+    # clGetDeviceInfo(dev, CL_DEVICE_NAME=0x102B, 128, dev_name, NULL)
+    |> a64_ldr64(0, Sp, 16)
+    |> a64_imm32(Gp(1), 0x102B)
+    |> a64_imm32(Gp(2), 128)
+    |> a64_add_sp_imm(Gp(3), 112)
+    |> a64_imm32(Gp(4), 0)
+    |> a64_bl_stub(5)
+    |> a64_abort_nz(0, 12, epi)
+    |> a64_add_sp_imm(Gp(0), 112)
+    |> a64_bl_stub(0)
+    |> a64_imm32(Gp(0), 0)
+    |> a64_bl_stub(1)
+    # clCreateContext(NULL, 1, &dev, NULL, NULL, &err)
+    |> a64_imm32(Gp(0), 0)
+    |> a64_imm32(Gp(1), 1)
+    |> a64_add_sp_imm(Gp(2), 16)
+    |> a64_imm32(Gp(3), 0)
+    |> a64_imm32(Gp(4), 0)
+    |> a64_add_sp_imm(Gp(5), 32)
+    |> a64_bl_stub(6)
+    |> a64_abort_z64(0, 13, epi)
+    |> a64_str64(0, Sp, 40)
+    # clCreateCommandQueue(ctx, dev, 0, &err)
+    |> a64_ldr64(0, Sp, 40)
+    |> a64_ldr64(1, Sp, 16)
+    |> a64_imm32(Gp(2), 0)
+    |> a64_add_sp_imm(Gp(3), 32)
+    |> a64_bl_stub(7)
+    |> a64_abort_z64(0, 14, epi)
+    |> a64_str64(0, Sp, 48)
+    # clCreateProgramWithSource(ctx, 1, &src_ptr, NULL, &err)
+    |> a64_adrp_add(Gp(8), c_src)
+    |> a64_str64(8, Sp, 80)
+    |> a64_ldr64(0, Sp, 40)
+    |> a64_imm32(Gp(1), 1)
+    |> a64_add_sp_imm(Gp(2), 80)
+    |> a64_imm32(Gp(3), 0)
+    |> a64_add_sp_imm(Gp(4), 32)
+    |> a64_bl_stub(8)
+    |> a64_abort_z64(0, 15, epi)
+    |> a64_str64(0, Sp, 56)
+    # clBuildProgram(prog, 1, &dev, NULL, NULL, NULL)
+    |> a64_ldr64(0, Sp, 56)
+    |> a64_imm32(Gp(1), 1)
+    |> a64_add_sp_imm(Gp(2), 16)
+    |> a64_imm32(Gp(3), 0)
+    |> a64_imm32(Gp(4), 0)
+    |> a64_imm32(Gp(5), 0)
+    |> a64_bl_stub(9)
+    |> a64_abort_nz(0, 16, epi)
+    # clCreateKernel(prog, "emela_kernel", &err)
+    |> a64_ldr64(0, Sp, 56)
+    |> a64_adrp_add(Gp(1), c_kname)
+    |> a64_add_sp_imm(Gp(2), 32)
+    |> a64_bl_stub(10)
+    |> a64_abort_z64(0, 17, epi)
+    |> a64_str64(0, Sp, 64)
+    # clCreateBuffer(ctx, CL_MEM_READ_WRITE|CL_MEM_COPY_HOST_PTR = 0x21, 1024, c_init, &err)
+    |> a64_ldr64(0, Sp, 40)
+    |> a64_imm32(Gp(1), 0x21)
+    |> a64_imm32(Gp(2), 1024)
+    |> a64_adrp_add(Gp(3), c_init)
+    |> a64_add_sp_imm(Gp(4), 32)
+    |> a64_bl_stub(11)
+    |> a64_abort_z64(0, 18, epi)
+    |> a64_str64(0, Sp, 72)
+    # clSetKernelArg(kern, 0, 8, &buf)
+    |> a64_ldr64(0, Sp, 64)
+    |> a64_imm32(Gp(1), 0)
+    |> a64_imm32(Gp(2), 8)
+    |> a64_add_sp_imm(Gp(3), 72)
+    |> a64_bl_stub(12)
+    |> a64_abort_nz(0, 19, epi)
+    # clEnqueueNDRangeKernel(q, kern, 1, NULL, &gws(64), &lws(64), 0, NULL, NULL)
+    |> a64_imm32(Gp(8), 64)
+    |> a64_str64(8, Sp, 88)
+    |> a64_str64(8, Sp, 96)
+    |> a64_str64(31, Sp, 0)
+    |> a64_ldr64(0, Sp, 48)
+    |> a64_ldr64(1, Sp, 64)
+    |> a64_imm32(Gp(2), 1)
+    |> a64_imm32(Gp(3), 0)
+    |> a64_add_sp_imm(Gp(4), 88)
+    |> a64_add_sp_imm(Gp(5), 96)
+    |> a64_imm32(Gp(6), 0)
+    |> a64_imm32(Gp(7), 0)
+    |> a64_bl_stub(13)
+    |> a64_abort_nz(0, 20, epi)
+    |> a64_ldr64(0, Sp, 48)
+    |> a64_bl_stub(15)
+    # clEnqueueReadBuffer(q, buf, CL_TRUE=1, 0, 1024, out, 0, NULL, NULL)
+    |> a64_str64(31, Sp, 0)
+    |> a64_ldr64(0, Sp, 48)
+    |> a64_ldr64(1, Sp, 72)
+    |> a64_imm32(Gp(2), 1)
+    |> a64_imm32(Gp(3), 0)
+    |> a64_imm32(Gp(4), 1024)
+    |> a64_add_sp_imm(Gp(5), 240)
+    |> a64_imm32(Gp(6), 0)
+    |> a64_imm32(Gp(7), 0)
+    |> a64_bl_stub(14)
+    |> a64_abort_nz(0, 21, epi)
+    |> a64_add_sp_imm(Gp(21), 240)
+    |> a64_imm32(Gp(22), 1024)
+    |> a64_write_all_fd1(2, epi)
+    |> a64_imm32(Gp(0), 0)
+    |> a64_bind(epi)
+    |> a64_add_sp(1280)
+    |> a64_ldr64(22, Sp, 40)
+    |> a64_ldr64(21, Sp, 32)
+    |> a64_ldr64(20, Sp, 24)
+    |> a64_ldr64(19, Sp, 16)
+    |> a64_ldp_post_sp(29, 30, 48)
+    |> a64_ret()
+
+  sys_syms = ["puts", "fflush", "write"]
+  cl_syms = [
+    "clGetPlatformIDs",
+    "clGetDeviceIDs",
+    "clGetDeviceInfo",
+    "clCreateContext",
+    "clCreateCommandQueue",
+    "clCreateProgramWithSource",
+    "clBuildProgram",
+    "clCreateKernel",
+    "clCreateBuffer",
+    "clSetKernelArg",
+    "clEnqueueNDRangeKernel",
+    "clEnqueueReadBuffer",
+    "clFinish",
+  ]
+  (text, rodata) = a64_finish(b5, List.length(sys_syms) + List.length(cl_syms))
+  bin = emit_macho_dynamic(
+    True,
+    text,
+    rodata,
+    0,
+    "emela_gpu_opencl_arm64",
+    [
+      Dylib("/usr/lib/libSystem.B.dylib", sys_syms),
+      Dylib("/System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCL", cl_syms),
+    ],
+    [],
+  )
+  verify_macho_invariants(bin, True)
+  bin
+}
+
+pub fn emit_linux_x64_opencl(cl_src: String, init_1024: Bytes) -> Bytes
+  fails AsmError | LinkerError {
+  if Bytes.size(init_1024) != 1024 {
+    fail LinkerError("BAD_BUF_SIZE", "expected 1024B init buffer")
+  }
+  b0 = x64_new()
+  (b1, c_src) = x64_rodata(b0, cstr_bytes(cl_src))
+  (b2, c_kname) = x64_rodata(b1, cstr_bytes("emela_kernel"))
+  (b3, c_init) = x64_rodata(b2, init_1024)
+  (b4, main_lbl) = x64_label(b3)
+  (b5, epi) = x64_label(b4)
+
+  # Stubs: 0=exit, 1=puts, 2=fflush, 3=write,
+  # 4=clGetPlatformIDs, 5=clGetDeviceIDs, 6=clGetDeviceInfo, 7=clCreateContext,
+  # 8=clCreateCommandQueue, 9=clCreateProgramWithSource, 10=clBuildProgram,
+  # 11=clCreateKernel, 12=clCreateBuffer, 13=clSetKernelArg, 14=clEnqueueNDRangeKernel,
+  # 15=clEnqueueReadBuffer, 16=clFinish
+  # Frame 1288B (8+48+1288=1344, 16B aligned):
+  # [rsp+0..23]=stack args(7,8,9), 32=plat, 40=dev, 48=np, 56=err, 64=ctx, 72=q, 80=prog,
+  # 88=kern, 96=buf, 104=src_ptr, 112=gws, 120=lws, 128..255=dev_name, 256..1279=out(1024)
+  frame = 1288
+  b6 = b5
+    |> x64_call_lbl(main_lbl)
+    |> x64_mov_rr32(Rdi, Rax)
+    |> x64_call_stub(0)
+    |> x64_bind(main_lbl)
+  b7 = sysv_prologue(b6, frame)
+  b8 = b7
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 32)
+    |> x64_lea_disp(Rdx, Rsp, 48)
+    |> x64_call_stub(4)
+    |> sysv_abort_nz32(Rax, 10, epi)
+    |> x64_mov_rm64(Rdi, Rsp, 32)
+    |> x64_mov_imm32(Rsi, 4)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_lea_disp(Rcx, Rsp, 40)
+    |> x64_lea_disp(Reg8, Rsp, 48)
+    |> x64_call_stub(5)
+    |> sysv_abort_nz32(Rax, 11, epi)
+    |> x64_mov_rm64(Rdi, Rsp, 40)
+    |> x64_mov_imm32(Rsi, 0x102B)
+    |> x64_mov_imm64(Rdx, 128, 0)
+    |> x64_lea_disp(Rcx, Rsp, 128)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_call_stub(6)
+    |> sysv_abort_nz32(Rax, 12, epi)
+    |> x64_lea_disp(Rdi, Rsp, 128)
+    |> x64_call_stub(1)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_call_stub(2)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_lea_disp(Rdx, Rsp, 40)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Rsp, 56)
+    |> x64_call_stub(7)
+    |> sysv_abort_z64(Rax, 13, epi)
+    |> x64_mov_mr64(Rsp, 64, Rax)
+    |> x64_mov_rr(Rdi, Rax)
+    |> x64_mov_rm64(Rsi, Rsp, 40)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_disp(Rcx, Rsp, 56)
+    |> x64_call_stub(8)
+    |> sysv_abort_z64(Rax, 14, epi)
+    |> x64_mov_mr64(Rsp, 72, Rax)
+    |> x64_lea_rip(Rax, c_src)
+    |> x64_mov_mr64(Rsp, 104, Rax)
+    |> x64_mov_rm64(Rdi, Rsp, 64)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_lea_disp(Rdx, Rsp, 104)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_lea_disp(Reg8, Rsp, 56)
+    |> x64_call_stub(9)
+    |> sysv_abort_z64(Rax, 15, epi)
+    |> x64_mov_mr64(Rsp, 80, Rax)
+    |> x64_mov_rr(Rdi, Rax)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_lea_disp(Rdx, Rsp, 40)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_stub(10)
+    |> sysv_abort_nz32(Rax, 16, epi)
+    |> x64_mov_rm64(Rdi, Rsp, 80)
+    |> x64_lea_rip(Rsi, c_kname)
+    |> x64_lea_disp(Rdx, Rsp, 56)
+    |> x64_call_stub(11)
+    |> sysv_abort_z64(Rax, 17, epi)
+    |> x64_mov_mr64(Rsp, 88, Rax)
+    |> x64_mov_rm64(Rdi, Rsp, 64)
+    |> x64_mov_imm64(Rsi, 0x21, 0)
+    |> x64_mov_imm64(Rdx, 1024, 0)
+    |> x64_lea_rip(Rcx, c_init)
+    |> x64_lea_disp(Reg8, Rsp, 56)
+    |> x64_call_stub(12)
+    |> sysv_abort_z64(Rax, 18, epi)
+    |> x64_mov_mr64(Rsp, 96, Rax)
+    |> x64_mov_rm64(Rdi, Rsp, 88)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm64(Rdx, 8, 0)
+    |> x64_lea_disp(Rcx, Rsp, 96)
+    |> x64_call_stub(13)
+    |> sysv_abort_nz32(Rax, 19, epi)
+    |> x64_mov_imm64(Rax, 64, 0)
+    |> x64_mov_mr64(Rsp, 112, Rax)
+    |> x64_mov_mr64(Rsp, 120, Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0, Rax)
+    |> x64_mov_mr64(Rsp, 8, Rax)
+    |> x64_mov_mr64(Rsp, 16, Rax)
+    |> x64_mov_rm64(Rdi, Rsp, 72)
+    |> x64_mov_rm64(Rsi, Rsp, 88)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_lea_disp(Reg8, Rsp, 112)
+    |> x64_lea_disp(Reg9, Rsp, 120)
+    |> x64_call_stub(14)
+    |> sysv_abort_nz32(Rax, 20, epi)
+    |> x64_mov_rm64(Rdi, Rsp, 72)
+    |> x64_call_stub(16)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0, Rax)
+    |> x64_mov_mr64(Rsp, 8, Rax)
+    |> x64_mov_mr64(Rsp, 16, Rax)
+    |> x64_mov_rm64(Rdi, Rsp, 72)
+    |> x64_mov_rm64(Rsi, Rsp, 96)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_mov_imm64(Reg8, 1024, 0)
+    |> x64_lea_disp(Reg9, Rsp, 256)
+    |> x64_call_stub(15)
+    |> sysv_abort_nz32(Rax, 21, epi)
+    |> x64_lea_disp(Reg12, Rsp, 256)
+    |> x64_mov_imm64(Reg13, 1024, 0)
+    |> sysv_write_all_fd1(3, epi)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_bind(epi)
+    |> sysv_epilogue(frame)
+
+  syms = [
+    "exit",
+    "puts",
+    "fflush",
+    "write",
+    "clGetPlatformIDs",
+    "clGetDeviceIDs",
+    "clGetDeviceInfo",
+    "clCreateContext",
+    "clCreateCommandQueue",
+    "clCreateProgramWithSource",
+    "clBuildProgram",
+    "clCreateKernel",
+    "clCreateBuffer",
+    "clSetKernelArg",
+    "clEnqueueNDRangeKernel",
+    "clEnqueueReadBuffer",
+    "clFinish",
+  ]
+  (text, rodata) = x64_finish(b8, List.length(syms))
+  bin = emit_elf64_dynamic(
+    False,
+    "/lib64/ld-linux-x86-64.so.2",
+    ["libc.so.6", "libOpenCL.so.1"],
+    syms,
+    text,
+    rodata,
+    0,
+  )
+  verify_elf64_invariants(bin, False)
+  bin
+}
+
+fn emit_win64_opencl_body(cl_src: String, init_1024: Bytes, plat_idx: Int, rdata_rva: Int) -> Bytes
+  fails AsmError {
+  text_rva = 0x1000
+  s_getstd = rdata_rva
+  s_write = rdata_rva + 8
+  s_exit = rdata_rva + 16
+  s_alloc = rdata_rva + 24
+  # NULL @ +32
+  s_plats = rdata_rva + 40
+  s_devs = rdata_rva + 48
+  s_dinfo = rdata_rva + 56
+  s_ctx = rdata_rva + 64
+  s_queue = rdata_rva + 72
+  s_prog = rdata_rva + 80
+  s_build = rdata_rva + 88
+  s_kern = rdata_rva + 96
+  s_buf = rdata_rva + 104
+  s_sarg = rdata_rva + 112
+  s_enq = rdata_rva + 120
+  s_read = rdata_rva + 128
+  s_fin = rdata_rva + 136
+
+  b0 = x64_new()
+  (b1, c_src) = x64_rodata(b0, cstr_bytes(cl_src))
+  (b2, c_kname) = x64_rodata(b1, cstr_bytes("emela_kernel"))
+  (b3, c_hex) = x64_rodata(b2, Bytes.encode_utf8("0123456789ABCDEF"))
+  (b4, c_nl) = x64_rodata(b3, bytes_of([10]))
+  (b5, c_init) = x64_rodata(b4, init_1024)
+
+  # Keep stack frame well under 4 KiB (no __chkstk needed!). Allocate 3072B via VirtualAlloc
+  # (0..1023 = readback u32[256], 1024..3071 = uppercase hex[2048])!
+  # Frame 0x188 (8+64+0x188 = 0x1D0, 16B aligned):
+  # [rsp+0x20..0x4F]=shadow/stack args, 0x60=written/np, 0x68=err, 0x70=plats[4] (0x70..0x8F)
+  # 0x90=dev, 0x98=ctx, 0xA0=q, 0xA8=prog, 0xB0=kern, 0xB8=buf, 0xC0=src_ptr, 0xC8=gws, 0xD0=lws
+  # 0xD8..0x157=dev_name(128)
+  frame = 0x188
+  x64_check_frame_align(8, frame)
+  b6 = b5
+    |> x64_push(Rbp)
+    |> x64_push(Rbx)
+    |> x64_push(Rdi)
+    |> x64_push(Rsi)
+    |> x64_push(Reg12)
+    |> x64_push(Reg13)
+    |> x64_push(Reg14)
+    |> x64_push(Reg15)
+    |> x64_sub_rsp(frame)
+    |> x64_mov_imm32(Rcx, -11)
+    |> x64_call_iat(text_rva, s_getstd)
+    |> x64_mov_rr(Reg12, Rax)
+    # VirtualAlloc(NULL, 4096, MEM_COMMIT|MEM_RESERVE=0x3000, PAGE_READWRITE=4)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_mov_imm64(Rdx, 4096, 0)
+    |> x64_mov_imm32(Reg8, 0x3000)
+    |> x64_mov_imm32(Reg9, 4)
+    |> x64_call_iat(text_rva, s_alloc)
+    |> win64_fail_z64(text_rva, s_exit, 9)
+    |> x64_mov_rr(Reg14, Rax)
+    |> x64_lea_disp(Reg15, Rax, 1024)
+    # clGetPlatformIDs(4, &plats[0], &np)
+    |> x64_mov_imm32(Rcx, 4)
+    |> x64_lea_disp(Rdx, Rsp, 0x70)
+    |> x64_lea_disp(Reg8, Rsp, 0x60)
+    |> x64_call_iat(text_rva, s_plats)
+    |> win64_fail_nz(text_rva, s_exit, 10)
+    # clGetDeviceIDs(plats[plat_idx], CL_DEVICE_TYPE_GPU=4, 1, &dev, &np)
+    |> x64_mov_rm64(Rcx, Rsp, 0x70 + plat_idx * 8)
+    |> x64_mov_imm32(Rdx, 4)
+    |> x64_mov_imm32(Reg8, 1)
+    |> x64_lea_disp(Reg9, Rsp, 0x90)
+    |> x64_lea_disp(Rax, Rsp, 0x60)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_call_iat(text_rva, s_devs)
+    |> win64_fail_nz(text_rva, s_exit, 11)
+    # clGetDeviceInfo(dev, CL_DEVICE_NAME=0x102B, 128, dev_name, NULL)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_mov_rm64(Rcx, Rsp, 0x90)
+    |> x64_mov_imm32(Rdx, 0x102B)
+    |> x64_mov_imm64(Reg8, 128, 0)
+    |> x64_lea_disp(Reg9, Rsp, 0xD8)
+    |> x64_call_iat(text_rva, s_dinfo)
+    |> win64_fail_nz(text_rva, s_exit, 12)
+    # clCreateContext(NULL, 1, &dev, NULL, NULL, &err)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_lea_disp(Rax, Rsp, 0x68)
+    |> x64_mov_mr64(Rsp, 0x28, Rax)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_lea_disp(Reg8, Rsp, 0x90)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_iat(text_rva, s_ctx)
+    |> win64_fail_z64(text_rva, s_exit, 13)
+    |> x64_mov_mr64(Rsp, 0x98, Rax)
+    # clCreateCommandQueue(ctx, dev, 0, &err)
+    |> x64_mov_rm64(Rcx, Rsp, 0x98)
+    |> x64_mov_rm64(Rdx, Rsp, 0x90)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_lea_disp(Reg9, Rsp, 0x68)
+    |> x64_call_iat(text_rva, s_queue)
+    |> win64_fail_z64(text_rva, s_exit, 14)
+    |> x64_mov_mr64(Rsp, 0xA0, Rax)
+    # clCreateProgramWithSource(ctx, 1, &src_ptr, NULL, &err)
+    |> x64_lea_rip(Rax, c_src)
+    |> x64_mov_mr64(Rsp, 0xC0, Rax)
+    |> x64_lea_disp(Rax, Rsp, 0x68)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_mov_rm64(Rcx, Rsp, 0x98)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_lea_disp(Reg8, Rsp, 0xC0)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_iat(text_rva, s_prog)
+    |> win64_fail_z64(text_rva, s_exit, 15)
+    |> x64_mov_mr64(Rsp, 0xA8, Rax)
+    # clBuildProgram(prog, 1, &dev, NULL, NULL, NULL)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_mov_mr64(Rsp, 0x28, Rax)
+    |> x64_mov_rm64(Rcx, Rsp, 0xA8)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_lea_disp(Reg8, Rsp, 0x90)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_iat(text_rva, s_build)
+    |> win64_fail_nz(text_rva, s_exit, 16)
+    # clCreateKernel(prog, "emela_kernel", &err)
+    |> x64_mov_rm64(Rcx, Rsp, 0xA8)
+    |> x64_lea_rip(Rdx, c_kname)
+    |> x64_lea_disp(Reg8, Rsp, 0x68)
+    |> x64_call_iat(text_rva, s_kern)
+    |> win64_fail_z64(text_rva, s_exit, 17)
+    |> x64_mov_mr64(Rsp, 0xB0, Rax)
+    # clCreateBuffer(ctx, 0x21, 1024, c_init, &err)
+    |> x64_lea_disp(Rax, Rsp, 0x68)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_mov_rm64(Rcx, Rsp, 0x98)
+    |> x64_mov_imm64(Rdx, 0x21, 0)
+    |> x64_mov_imm64(Reg8, 1024, 0)
+    |> x64_lea_rip(Reg9, c_init)
+    |> x64_call_iat(text_rva, s_buf)
+    |> win64_fail_z64(text_rva, s_exit, 18)
+    |> x64_mov_mr64(Rsp, 0xB8, Rax)
+    # clSetKernelArg(kern, 0, 8, &buf)
+    |> x64_mov_rm64(Rcx, Rsp, 0xB0)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_mov_imm64(Reg8, 8, 0)
+    |> x64_lea_disp(Reg9, Rsp, 0xB8)
+    |> x64_call_iat(text_rva, s_sarg)
+    |> win64_fail_nz(text_rva, s_exit, 19)
+    # clEnqueueNDRangeKernel(q, kern, 1, NULL, &gws, &lws, 0, NULL, NULL)
+    |> x64_mov_imm64(Rax, 64, 0)
+    |> x64_mov_mr64(Rsp, 0xC8, Rax)
+    |> x64_mov_mr64(Rsp, 0xD0, Rax)
+    |> x64_lea_disp(Rax, Rsp, 0xC8)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_lea_disp(Rax, Rsp, 0xD0)
+    |> x64_mov_mr64(Rsp, 0x28, Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x30, Rax)
+    |> x64_mov_mr64(Rsp, 0x38, Rax)
+    |> x64_mov_mr64(Rsp, 0x40, Rax)
+    |> x64_mov_rm64(Rcx, Rsp, 0xA0)
+    |> x64_mov_rm64(Rdx, Rsp, 0xB0)
+    |> x64_mov_imm32(Reg8, 1)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_iat(text_rva, s_enq)
+    |> win64_fail_nz(text_rva, s_exit, 20)
+    |> x64_mov_rm64(Rcx, Rsp, 0xA0)
+    |> x64_call_iat(text_rva, s_fin)
+    # clEnqueueReadBuffer(q, buf, 1, 0, 1024, r14, 0, NULL, NULL)
+    |> x64_mov_imm64(Rax, 1024, 0)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_mov_mr64(Rsp, 0x28, Reg14)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x30, Rax)
+    |> x64_mov_mr64(Rsp, 0x38, Rax)
+    |> x64_mov_mr64(Rsp, 0x40, Rax)
+    |> x64_mov_rm64(Rcx, Rsp, 0xA0)
+    |> x64_mov_rm64(Rdx, Rsp, 0xB8)
+    |> x64_mov_imm32(Reg8, 1)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_iat(text_rva, s_read)
+    |> win64_fail_nz(text_rva, s_exit, 21)
+    |> x64_lea_disp(Rax, Rsp, 0xD8)
+    |> win64_puts_ptr(text_rva, s_write, Rax, c_nl)
+    |> win64_dump_u32_hex(text_rva, s_write, c_hex, 256)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_call_iat(text_rva, s_exit)
+
+  (text, rodata) = x64_finish(b6, 0)
+  Bytes.concat([text, rodata])
+}
+
+pub fn emit_windows_x64_opencl(cl_src: String, init_1024: Bytes, plat_idx: Int) -> Bytes
+  fails AsmError | LinkerError {
+  if Bytes.size(init_1024) != 1024 {
+    fail LinkerError("BAD_BUF_SIZE", "expected 1024B init buffer")
+  }
+  draft = emit_win64_opencl_body(cl_src, init_1024, plat_idx, 0x2000)
+  rdata_rva = pe32_rdata_rva_for_text(Bytes.size(draft))
+  full = emit_win64_opencl_body(cl_src, init_1024, plat_idx, rdata_rva)
+  bin = emit_pe32_plus(
+    full,
+    0,
+    [
+      Dll("KERNEL32.DLL", ["GetStdHandle", "WriteFile", "ExitProcess", "VirtualAlloc"]),
+      Dll(
+        "OPENCL.DLL",
+        [
+          "clGetPlatformIDs",
+          "clGetDeviceIDs",
+          "clGetDeviceInfo",
+          "clCreateContext",
+          "clCreateCommandQueue",
+          "clCreateProgramWithSource",
+          "clBuildProgram",
+          "clCreateKernel",
+          "clCreateBuffer",
+          "clSetKernelArg",
+          "clEnqueueNDRangeKernel",
+          "clEnqueueReadBuffer",
+          "clFinish",
+        ],
+      ),
+    ],
+  )
+  verify_pe32_invariants(bin)
+  bin
+}

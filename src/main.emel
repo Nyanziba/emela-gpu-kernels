@@ -1,0 +1,157 @@
+import Cabi.Asm.{AsmError}
+import Cabi.Egl.{EglError}
+import Cabi.Linker.{LinkerError}
+import EmitCuda.{emit_windows_x64_cuda}
+import EmitD3d11.{emit_windows_x64_d3d11}
+import EmitGlCompute.{emit_linux_x64_egl_compute}
+import EmitGlShader.{
+  emit_linux_x64_egl_shader,
+  emit_macos_arm64_cgl_shader,
+  emit_macos_x64_cgl_shader,
+}
+import EmitMetal.{emit_macos_arm64_metal}
+import EmitOpencl.{emit_linux_x64_opencl, emit_macos_arm64_opencl, emit_windows_x64_opencl}
+import EmitVulkan.{emit_linux_x64_vulkan_compute, emit_windows_x64_vulkan_compute}
+import Kernels.{emit_cuda_ptx, emit_glsl_compute, emit_hlsl_cs50, emit_metal_msl, emit_opencl_c}
+import Oracle.{
+  all_kernels,
+  all_shaders,
+  kernel_expected_words,
+  kernel_init_bytes,
+  kernel_name,
+  parse_kernel,
+  parse_shader,
+  shader_name,
+}
+import Shaders.{fragment_shader_410, vertex_shader_410}
+import Spirv.{emit_spirv}
+import Std.Bytes.{Bytes}
+import Std.Process.{
+  Args,
+  EXIT_FAILURE,
+  EXIT_SUCCESS,
+  ExitCode,
+  Stderr,
+  Stdout,
+  SystemArgs,
+  SystemStderr,
+  SystemStdout,
+}
+
+pub fn emit_artifact(backend: String, name: String) -> Bytes
+  fails AsmError | LinkerError | EglError {
+  backend match {
+    "macos-arm64-cgl-shader" -> {
+      parse_shader(name) match {
+        Some(s) -> emit_macos_arm64_cgl_shader(
+          vertex_shader_410(),
+          fragment_shader_410(s),
+          256,
+          256,
+        )
+        None -> fail EglError("BAD_SHADER", "unknown shader: #{name}")
+      }
+    }
+    "macos-x64-cgl-shader" -> {
+      parse_shader(name) match {
+        Some(s) -> emit_macos_x64_cgl_shader(vertex_shader_410(), fragment_shader_410(s), 256, 256)
+        None    -> fail EglError("BAD_SHADER", "unknown shader: #{name}")
+      }
+    }
+    "linux-x64-egl-shader" -> {
+      parse_shader(name) match {
+        Some(s) -> emit_linux_x64_egl_shader(vertex_shader_410(), fragment_shader_410(s), 256, 256)
+        None    -> fail EglError("BAD_SHADER", "unknown shader: #{name}")
+      }
+    }
+    _ -> {
+      parse_kernel(name) match {
+        None -> fail EglError("BAD_KERNEL", "unknown kernel: #{name}")
+        Some(k) -> {
+          init = kernel_init_bytes(k)
+          backend match {
+            "linux-x64-egl-compute" -> emit_linux_x64_egl_compute(emit_glsl_compute(k), init)
+            "macos-arm64-opencl"    -> emit_macos_arm64_opencl(emit_opencl_c(k), init)
+            "linux-x64-opencl"      -> emit_linux_x64_opencl(emit_opencl_c(k), init)
+            "windows-x64-opencl-0"  -> emit_windows_x64_opencl(emit_opencl_c(k), init, 0)
+            "windows-x64-opencl-1"  -> emit_windows_x64_opencl(emit_opencl_c(k), init, 1)
+            "macos-arm64-metal"     -> emit_macos_arm64_metal(emit_metal_msl(k), init)
+            "windows-x64-cuda"      -> emit_windows_x64_cuda(emit_cuda_ptx(k), init)
+            "windows-x64-d3d11"     -> emit_windows_x64_d3d11(emit_hlsl_cs50(k), init)
+            "linux-x64-vulkan"      -> emit_linux_x64_vulkan_compute(emit_spirv(k), init)
+            "windows-x64-vulkan"    -> emit_windows_x64_vulkan_compute(emit_spirv(k), init)
+            _                       -> fail EglError("BAD_BACKEND", "unknown backend: #{backend}")
+          }
+        }
+      }
+    }
+  }
+}
+
+fn main() -> ExitCode {
+  with SystemArgs, SystemStdout, SystemStderr {
+    args <- Args
+    stdout <- Stdout
+    stderr <- Stderr
+    args.list() match {
+      ["--list"] -> {
+        List.each(all_kernels(), |k| stdout.print_line("kernel:#{kernel_name(k)}"))
+        List.each(all_shaders(), |s| stdout.print_line("shader:#{shader_name(s)}"))
+        EXIT_SUCCESS
+      }
+      ["spirv", name] -> {
+        parse_kernel(name) match {
+          Some(k) -> {
+            stdout.print(Bytes.to_hex(emit_spirv(k)))
+            EXIT_SUCCESS
+          }
+          None -> {
+            stderr.print_line("unknown kernel: #{name}")
+            EXIT_FAILURE
+          }
+        }
+      }
+      ["oracle", name] -> {
+        parse_kernel(name) match {
+          Some(k) -> {
+            ws = List.map(kernel_expected_words(k), |w| "#{w}")
+            stdout.print_line(String.join(ws, ","))
+            EXIT_SUCCESS
+          }
+          None -> {
+            stderr.print_line("unknown kernel: #{name}")
+            EXIT_FAILURE
+          }
+        }
+      }
+      ["emit", backend, name] -> {
+        hx = Bytes.to_hex(emit_artifact(backend, name)) escape {
+          AsmError(code:, detail:) -> {
+            stderr.print_line("#{code}: #{detail}")
+            ""
+          }
+          LinkerError(code:, detail:) -> {
+            stderr.print_line("#{code}: #{detail}")
+            ""
+          }
+          EglError(code:, detail:) -> {
+            stderr.print_line("#{code}: #{detail}")
+            ""
+          }
+        }
+        if hx == "" {
+          EXIT_FAILURE
+        } else {
+          stdout.print(hx)
+          EXIT_SUCCESS
+        }
+      }
+      _ -> {
+        stderr.print_line(
+          "usage: emela-gpu-kernels --list | spirv <k> | oracle <k> | emit <backend> <name>",
+        )
+        EXIT_FAILURE
+      }
+    }
+  }
+}

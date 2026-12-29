@@ -1,0 +1,935 @@
+# Pure-Emela standalone GPU shader executables (GLSL 410 Core, vertexless fullscreen triangle):
+# - macOS arm64 Mach-O (OpenGL.framework CGL)
+# - macOS x86_64 Mach-O (OpenGL.framework CGL, Rosetta 2)
+# - Linux x86_64 ELF64 (libEGL.so.1 + libGL.so.1 surfaceless Core Profile 4.3)
+# Uses malloc/free + partial-write-safe write loop for arbitrarily sized RGBA8 framebuffers (e.g. 256x256).
+
+import AsmUtil.{
+  a64_abort_nz,
+  a64_abort_z64,
+  a64_write_all_fd1,
+  sysv_abort_nz32,
+  sysv_abort_z64,
+  sysv_epilogue,
+  sysv_prologue,
+  sysv_write_all_fd1,
+}
+import Cabi.Asm.{
+  A64Asm,
+  AsmError,
+  Gp,
+  Rax,
+  Rbx,
+  Rcx,
+  Rdi,
+  Rdx,
+  Reg12,
+  Reg13,
+  Reg14,
+  Reg15,
+  Reg8,
+  Reg9,
+  Rsi,
+  Rsp,
+  Sp,
+  X64Asm,
+  a64_add_sp,
+  a64_add_sp_imm,
+  a64_adrp_add,
+  a64_b,
+  a64_b_eq,
+  a64_bind,
+  a64_bl_stub,
+  a64_cmp32_reg,
+  a64_finish,
+  a64_imm32,
+  a64_label,
+  a64_ldp_post_sp,
+  a64_ldr32,
+  a64_ldr64,
+  a64_mov,
+  a64_new,
+  a64_ret,
+  a64_rodata,
+  a64_stp_pre_sp,
+  a64_str32,
+  a64_str64,
+  a64_sub_sp,
+  cstr_bytes,
+  u32s_le,
+  x64_bind,
+  x64_call_lbl,
+  x64_call_reg,
+  x64_call_stub,
+  x64_cmp_r32_imm,
+  x64_finish,
+  x64_je,
+  x64_jmp,
+  x64_jne,
+  x64_label,
+  x64_lea_disp,
+  x64_lea_rip,
+  x64_mov_imm32,
+  x64_mov_imm64,
+  x64_mov_mr32,
+  x64_mov_mr64,
+  x64_mov_rm32,
+  x64_mov_rm64,
+  x64_mov_rr,
+  x64_mov_rr32,
+  x64_new,
+  x64_rodata,
+  x64_test_rr64,
+  x64_xor_rr32,
+}
+import Cabi.Egl.{
+  EGL_ALPHA_SIZE,
+  EGL_BLUE_SIZE,
+  EGL_GREEN_SIZE,
+  EGL_HEIGHT,
+  EGL_NONE,
+  EGL_OPENGL_API,
+  EGL_OPENGL_BIT,
+  EGL_PBUFFER_BIT,
+  EGL_PLATFORM_SURFACELESS_MESA,
+  EGL_RED_SIZE,
+  EGL_RENDERABLE_TYPE,
+  EGL_SURFACE_TYPE,
+  EGL_WIDTH,
+  EglError,
+  validate_egl_int_attrs,
+}
+import Cabi.Linker.{
+  Dylib,
+  LinkerError,
+  emit_elf64_dynamic,
+  emit_macho_dynamic,
+  verify_elf64_invariants,
+  verify_macho_invariants,
+}
+import Std.Bytes.{Bytes}
+
+pub fn emit_macos_arm64_cgl_shader(vs_src: String, fs_src: String, w: Int, h: Int) -> Bytes
+  fails AsmError | LinkerError {
+  px_bytes = w * h * 4
+  b0 = a64_new()
+  (b1, c_attrs) = a64_rodata(b0, u32s_le([73, 99, 0x3200, 96, 0]))
+  (b2, c_vs) = a64_rodata(b1, cstr_bytes(vs_src))
+  (b3, c_fs) = a64_rodata(b2, cstr_bytes(fs_src))
+  (b4, epi) = a64_label(b3)
+  (b5, fb_ok) = a64_label(b4)
+
+  # Stubs:
+  # 0=puts, 1=fflush, 2=write, 3=malloc, 4=free
+  # 5=CGLChoosePixelFormat, 6=CGLCreateContext, 7=CGLSetCurrentContext
+  # 8=glGetString, 9=glGenFramebuffers, 10=glBindFramebuffer
+  # 11=glGenTextures, 12=glBindTexture, 13=glTexImage2D, 14=glFramebufferTexture2D
+  # 15=glCheckFramebufferStatus, 16=glCreateShader, 17=glShaderSource, 18=glCompileShader
+  # 19=glGetShaderiv, 20=glCreateProgram, 21=glAttachShader, 22=glLinkProgram
+  # 23=glGetProgramiv, 24=glUseProgram, 25=glGenVertexArrays, 26=glBindVertexArray
+  # 27=glViewport, 28=glDrawArrays, 29=glFinish, 30=glReadPixels
+  # Frame: stp x29,x30,-48; save x19..x22 at [sp+16..40]; sub sp, 80
+  # Stack locals: [sp+0]=arg9, 8=src_ptr, 16=pix, 24=ctx, 32=npix, 36=fbo, 40=tex, 44=vao, 48=ok
+  b6 = b5
+    |> a64_stp_pre_sp(29, 30, -48)
+    |> a64_mov(Gp(29), Sp)
+    |> a64_str64(19, Sp, 16)
+    |> a64_str64(20, Sp, 24)
+    |> a64_str64(21, Sp, 32)
+    |> a64_str64(22, Sp, 40)
+    |> a64_sub_sp(80)
+    # CGL init
+    |> a64_adrp_add(Gp(0), c_attrs)
+    |> a64_add_sp_imm(Gp(1), 16)
+    |> a64_add_sp_imm(Gp(2), 32)
+    |> a64_bl_stub(5)
+    |> a64_abort_nz(0, 10, epi)
+    |> a64_ldr64(0, Sp, 16)
+    |> a64_imm32(Gp(1), 0)
+    |> a64_add_sp_imm(Gp(2), 24)
+    |> a64_bl_stub(6)
+    |> a64_abort_nz(0, 11, epi)
+    |> a64_ldr64(0, Sp, 24)
+    |> a64_bl_stub(7)
+    |> a64_abort_nz(0, 12, epi)
+    # Print GL_RENDERER + fflush(NULL)
+    |> a64_imm32(Gp(0), 0x1F01)
+    |> a64_bl_stub(8)
+    |> a64_abort_z64(0, 13, epi)
+    |> a64_bl_stub(0)
+    |> a64_imm32(Gp(0), 0)
+    |> a64_bl_stub(1)
+    # FBO + RGBA8 texture
+    |> a64_imm32(Gp(0), 1)
+    |> a64_add_sp_imm(Gp(1), 36)
+    |> a64_bl_stub(9)
+    |> a64_imm32(Gp(0), 0x8D40)
+    |> a64_ldr32(1, Sp, 36)
+    |> a64_bl_stub(10)
+    |> a64_imm32(Gp(0), 1)
+    |> a64_add_sp_imm(Gp(1), 40)
+    |> a64_bl_stub(11)
+    |> a64_imm32(Gp(0), 0x0DE1)
+    |> a64_ldr32(1, Sp, 40)
+    |> a64_bl_stub(12)
+    |> a64_str64(31, Sp, 0)
+    |> a64_imm32(Gp(0), 0x0DE1)
+    |> a64_imm32(Gp(1), 0)
+    |> a64_imm32(Gp(2), 0x8058)
+    |> a64_imm32(Gp(3), w)
+    |> a64_imm32(Gp(4), h)
+    |> a64_imm32(Gp(5), 0)
+    |> a64_imm32(Gp(6), 0x1908)
+    |> a64_imm32(Gp(7), 0x1401)
+    |> a64_bl_stub(13)
+    |> a64_imm32(Gp(0), 0x8D40)
+    |> a64_imm32(Gp(1), 0x8CE0)
+    |> a64_imm32(Gp(2), 0x0DE1)
+    |> a64_ldr32(3, Sp, 40)
+    |> a64_imm32(Gp(4), 0)
+    |> a64_bl_stub(14)
+    |> a64_imm32(Gp(0), 0x8D40)
+    |> a64_bl_stub(15)
+    |> a64_imm32(Gp(9), 0x8CD5)
+    |> a64_cmp32_reg(0, 9)
+    |> a64_b_eq(fb_ok)
+    |> a64_imm32(Gp(0), 14)
+    |> a64_b(epi)
+    |> a64_bind(fb_ok)
+
+  # Compile VS
+  b7 = b6
+    |> a64_imm32(Gp(0), 0x8B31)
+    |> a64_bl_stub(16)
+    |> a64_mov(Gp(19), Gp(0))
+    |> a64_adrp_add(Gp(8), c_vs)
+    |> a64_str64(8, Sp, 8)
+    |> a64_mov(Gp(0), Gp(19))
+    |> a64_imm32(Gp(1), 1)
+    |> a64_add_sp_imm(Gp(2), 8)
+    |> a64_imm32(Gp(3), 0)
+    |> a64_bl_stub(17)
+    |> a64_mov(Gp(0), Gp(19))
+    |> a64_bl_stub(18)
+    |> a64_str32(31, Sp, 48)
+    |> a64_mov(Gp(0), Gp(19))
+    |> a64_imm32(Gp(1), 0x8B81)
+    |> a64_add_sp_imm(Gp(2), 48)
+    |> a64_bl_stub(19)
+    |> a64_ldr32(8, Sp, 48)
+    |> a64_abort_z64(8, 21, epi)
+    # Compile FS
+    |> a64_imm32(Gp(0), 0x8B30)
+    |> a64_bl_stub(16)
+    |> a64_mov(Gp(20), Gp(0))
+    |> a64_adrp_add(Gp(8), c_fs)
+    |> a64_str64(8, Sp, 8)
+    |> a64_mov(Gp(0), Gp(20))
+    |> a64_imm32(Gp(1), 1)
+    |> a64_add_sp_imm(Gp(2), 8)
+    |> a64_imm32(Gp(3), 0)
+    |> a64_bl_stub(17)
+    |> a64_mov(Gp(0), Gp(20))
+    |> a64_bl_stub(18)
+    |> a64_str32(31, Sp, 48)
+    |> a64_mov(Gp(0), Gp(20))
+    |> a64_imm32(Gp(1), 0x8B81)
+    |> a64_add_sp_imm(Gp(2), 48)
+    |> a64_bl_stub(19)
+    |> a64_ldr32(8, Sp, 48)
+    |> a64_abort_z64(8, 22, epi)
+    # Link program
+    |> a64_bl_stub(20)
+    |> a64_mov(Gp(21), Gp(0))
+    |> a64_mov(Gp(0), Gp(21))
+    |> a64_mov(Gp(1), Gp(19))
+    |> a64_bl_stub(21)
+    |> a64_mov(Gp(0), Gp(21))
+    |> a64_mov(Gp(1), Gp(20))
+    |> a64_bl_stub(21)
+    |> a64_mov(Gp(0), Gp(21))
+    |> a64_bl_stub(22)
+    |> a64_str32(31, Sp, 48)
+    |> a64_mov(Gp(0), Gp(21))
+    |> a64_imm32(Gp(1), 0x8B82)
+    |> a64_add_sp_imm(Gp(2), 48)
+    |> a64_bl_stub(23)
+    |> a64_ldr32(8, Sp, 48)
+    |> a64_abort_z64(8, 23, epi)
+    # Use program + bind empty VAO + draw fullscreen triangle
+    |> a64_mov(Gp(0), Gp(21))
+    |> a64_bl_stub(24)
+    |> a64_imm32(Gp(0), 1)
+    |> a64_add_sp_imm(Gp(1), 44)
+    |> a64_bl_stub(25)
+    |> a64_ldr32(0, Sp, 44)
+    |> a64_bl_stub(26)
+    |> a64_imm32(Gp(0), 0)
+    |> a64_imm32(Gp(1), 0)
+    |> a64_imm32(Gp(2), w)
+    |> a64_imm32(Gp(3), h)
+    |> a64_bl_stub(27)
+    |> a64_imm32(Gp(0), 4)
+    |> a64_imm32(Gp(1), 0)
+    |> a64_imm32(Gp(2), 3)
+    |> a64_bl_stub(28)
+    |> a64_bl_stub(29)
+    # malloc(px_bytes), glReadPixels, write_all, free, return 0
+    |> a64_imm32(Gp(0), px_bytes)
+    |> a64_bl_stub(3)
+    |> a64_abort_z64(0, 24, epi)
+    |> a64_mov(Gp(19), Gp(0))
+    |> a64_imm32(Gp(0), 0)
+    |> a64_imm32(Gp(1), 0)
+    |> a64_imm32(Gp(2), w)
+    |> a64_imm32(Gp(3), h)
+    |> a64_imm32(Gp(4), 0x1908)
+    |> a64_imm32(Gp(5), 0x1401)
+    |> a64_mov(Gp(6), Gp(19))
+    |> a64_bl_stub(30)
+    |> a64_mov(Gp(21), Gp(19))
+    |> a64_imm32(Gp(22), px_bytes)
+    |> a64_write_all_fd1(2, epi)
+    |> a64_mov(Gp(0), Gp(19))
+    |> a64_bl_stub(4)
+    |> a64_imm32(Gp(0), 0)
+    |> a64_bind(epi)
+    |> a64_add_sp(80)
+    |> a64_ldr64(22, Sp, 40)
+    |> a64_ldr64(21, Sp, 32)
+    |> a64_ldr64(20, Sp, 24)
+    |> a64_ldr64(19, Sp, 16)
+    |> a64_ldp_post_sp(29, 30, 48)
+    |> a64_ret()
+
+  sys_syms = ["puts", "fflush", "write", "malloc", "free"]
+  gl_syms = [
+    "CGLChoosePixelFormat",
+    "CGLCreateContext",
+    "CGLSetCurrentContext",
+    "glGetString",
+    "glGenFramebuffers",
+    "glBindFramebuffer",
+    "glGenTextures",
+    "glBindTexture",
+    "glTexImage2D",
+    "glFramebufferTexture2D",
+    "glCheckFramebufferStatus",
+    "glCreateShader",
+    "glShaderSource",
+    "glCompileShader",
+    "glGetShaderiv",
+    "glCreateProgram",
+    "glAttachShader",
+    "glLinkProgram",
+    "glGetProgramiv",
+    "glUseProgram",
+    "glGenVertexArrays",
+    "glBindVertexArray",
+    "glViewport",
+    "glDrawArrays",
+    "glFinish",
+    "glReadPixels",
+  ]
+  (text, rodata) = a64_finish(b7, List.length(sys_syms) + List.length(gl_syms))
+  bin = emit_macho_dynamic(
+    True,
+    text,
+    rodata,
+    0,
+    "emela_gpu_shader_arm64",
+    [
+      Dylib("/usr/lib/libSystem.B.dylib", sys_syms),
+      Dylib("/System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL", gl_syms),
+    ],
+    [],
+  )
+  verify_macho_invariants(bin, True)
+  bin
+}
+
+pub fn emit_macos_x64_cgl_shader(vs_src: String, fs_src: String, w: Int, h: Int) -> Bytes
+  fails AsmError | LinkerError {
+  px_bytes = w * h * 4
+  b0 = x64_new()
+  (b1, c_attrs) = x64_rodata(b0, u32s_le([73, 99, 0x3200, 96, 0]))
+  (b2, c_vs) = x64_rodata(b1, cstr_bytes(vs_src))
+  (b3, c_fs) = x64_rodata(b2, cstr_bytes(fs_src))
+  (b4, main_lbl) = x64_label(b3)
+  (b5, epi) = x64_label(b4)
+  (b6, fb_ok) = x64_label(b5)
+
+  # Stubs:
+  # 0=exit, 1=puts, 2=fflush, 3=write, 4=malloc, 5=free
+  # 6=CGLChoosePixelFormat, 7=CGLCreateContext, 8=CGLSetCurrentContext
+  # 9=glGetString, 10=glGenFramebuffers, 11=glBindFramebuffer
+  # 12=glGenTextures, 13=glBindTexture, 14=glTexImage2D, 15=glFramebufferTexture2D
+  # 16=glCheckFramebufferStatus, 17=glCreateShader, 18=glShaderSource, 19=glCompileShader
+  # 20=glGetShaderiv, 21=glCreateProgram, 22=glAttachShader, 23=glLinkProgram
+  # 24=glGetProgramiv, 25=glUseProgram, 26=glGenVertexArrays, 27=glBindVertexArray
+  # 28=glViewport, 29=glDrawArrays, 30=glFinish, 31=glReadPixels
+  # Frame 88B (8+48+88=144, 16B aligned):
+  # [rsp+0..23]=stack args for glTexImage2D(7=format,8=type,9=data),
+  # [rsp+32]=src_ptr, 40=pix, 48=ctx, 56=npix, 60=fbo, 64=tex, 68=vao, 72=ok
+  frame = 88
+  b7 = b6
+    |> x64_call_lbl(main_lbl)
+    |> x64_mov_rr32(Rdi, Rax)
+    |> x64_call_stub(0)
+    |> x64_bind(main_lbl)
+  b8 = sysv_prologue(b7, frame)
+  b9 = b8
+    |> x64_lea_rip(Rdi, c_attrs)
+    |> x64_lea_disp(Rsi, Rsp, 40)
+    |> x64_lea_disp(Rdx, Rsp, 56)
+    |> x64_call_stub(6)
+    |> sysv_abort_nz32(Rax, 10, epi)
+    |> x64_mov_rm64(Rdi, Rsp, 40)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_lea_disp(Rdx, Rsp, 48)
+    |> x64_call_stub(7)
+    |> sysv_abort_nz32(Rax, 11, epi)
+    |> x64_mov_rm64(Rdi, Rsp, 48)
+    |> x64_call_stub(8)
+    |> sysv_abort_nz32(Rax, 12, epi)
+    # puts(glGetString(GL_RENDERER)); fflush(NULL)
+    |> x64_mov_imm32(Rdi, 0x1F01)
+    |> x64_call_stub(9)
+    |> sysv_abort_z64(Rax, 13, epi)
+    |> x64_mov_rr(Rdi, Rax)
+    |> x64_call_stub(1)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_call_stub(2)
+    # FBO + RGBA8 texture
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 60)
+    |> x64_call_stub(10)
+    |> x64_mov_imm32(Rdi, 0x8D40)
+    |> x64_mov_rm32(Rsi, Rsp, 60)
+    |> x64_call_stub(11)
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 64)
+    |> x64_call_stub(12)
+    |> x64_mov_imm32(Rdi, 0x0DE1)
+    |> x64_mov_rm32(Rsi, Rsp, 64)
+    |> x64_call_stub(13)
+    |> x64_mov_imm64(Rax, 0x1908, 0)
+    |> x64_mov_mr64(Rsp, 0, Rax)
+    |> x64_mov_imm64(Rax, 0x1401, 0)
+    |> x64_mov_mr64(Rsp, 8, Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 16, Rax)
+    |> x64_mov_imm32(Rdi, 0x0DE1)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, 0x8058)
+    |> x64_mov_imm32(Rcx, w)
+    |> x64_mov_imm32(Reg8, h)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_stub(14)
+    |> x64_mov_imm32(Rdi, 0x8D40)
+    |> x64_mov_imm32(Rsi, 0x8CE0)
+    |> x64_mov_imm32(Rdx, 0x0DE1)
+    |> x64_mov_rm32(Rcx, Rsp, 64)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_call_stub(15)
+    |> x64_mov_imm32(Rdi, 0x8D40)
+    |> x64_call_stub(16)
+    |> x64_cmp_r32_imm(Rax, 0x8CD5)
+    |> x64_je(fb_ok)
+    |> x64_mov_imm32(Rax, 14)
+    |> x64_jmp(epi)
+    |> x64_bind(fb_ok)
+    # Compile VS
+    |> x64_mov_imm32(Rdi, 0x8B31)
+    |> x64_call_stub(17)
+    |> x64_mov_rr32(Reg12, Rax)
+    |> x64_lea_rip(Rax, c_vs)
+    |> x64_mov_mr64(Rsp, 32, Rax)
+    |> x64_mov_rr32(Rdi, Reg12)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_lea_disp(Rdx, Rsp, 32)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_call_stub(18)
+    |> x64_mov_rr32(Rdi, Reg12)
+    |> x64_call_stub(19)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr32(Rsp, 72, Rax)
+    |> x64_mov_rr32(Rdi, Reg12)
+    |> x64_mov_imm32(Rsi, 0x8B81)
+    |> x64_lea_disp(Rdx, Rsp, 72)
+    |> x64_call_stub(20)
+    |> x64_mov_rm32(Rax, Rsp, 72)
+    |> sysv_abort_z64(Rax, 21, epi)
+    # Compile FS
+    |> x64_mov_imm32(Rdi, 0x8B30)
+    |> x64_call_stub(17)
+    |> x64_mov_rr32(Reg13, Rax)
+    |> x64_lea_rip(Rax, c_fs)
+    |> x64_mov_mr64(Rsp, 32, Rax)
+    |> x64_mov_rr32(Rdi, Reg13)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_lea_disp(Rdx, Rsp, 32)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_call_stub(18)
+    |> x64_mov_rr32(Rdi, Reg13)
+    |> x64_call_stub(19)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr32(Rsp, 72, Rax)
+    |> x64_mov_rr32(Rdi, Reg13)
+    |> x64_mov_imm32(Rsi, 0x8B81)
+    |> x64_lea_disp(Rdx, Rsp, 72)
+    |> x64_call_stub(20)
+    |> x64_mov_rm32(Rax, Rsp, 72)
+    |> sysv_abort_z64(Rax, 22, epi)
+    # Link program
+    |> x64_call_stub(21)
+    |> x64_mov_rr32(Reg14, Rax)
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_mov_rr32(Rsi, Reg12)
+    |> x64_call_stub(22)
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_mov_rr32(Rsi, Reg13)
+    |> x64_call_stub(22)
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_call_stub(23)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr32(Rsp, 72, Rax)
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_mov_imm32(Rsi, 0x8B82)
+    |> x64_lea_disp(Rdx, Rsp, 72)
+    |> x64_call_stub(24)
+    |> x64_mov_rm32(Rax, Rsp, 72)
+    |> sysv_abort_z64(Rax, 23, epi)
+    # Use program + bind empty VAO + draw fullscreen triangle
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_call_stub(25)
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 68)
+    |> x64_call_stub(26)
+    |> x64_mov_rm32(Rdi, Rsp, 68)
+    |> x64_call_stub(27)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, w)
+    |> x64_mov_imm32(Rcx, h)
+    |> x64_call_stub(28)
+    |> x64_mov_imm32(Rdi, 4)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, 3)
+    |> x64_call_stub(29)
+    |> x64_call_stub(30)
+    # malloc(px_bytes), glReadPixels, write_all, free
+    |> x64_mov_imm64(Rdi, px_bytes, 0)
+    |> x64_call_stub(4)
+    |> sysv_abort_z64(Rax, 24, epi)
+    |> x64_mov_rr(Rbx, Rax)
+    |> x64_mov_mr64(Rsp, 0, Rbx)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, w)
+    |> x64_mov_imm32(Rcx, h)
+    |> x64_mov_imm32(Reg8, 0x1908)
+    |> x64_mov_imm32(Reg9, 0x1401)
+    |> x64_call_stub(31)
+    |> x64_mov_rr(Reg12, Rbx)
+    |> x64_mov_imm64(Reg13, px_bytes, 0)
+    |> sysv_write_all_fd1(3, epi)
+    |> x64_mov_rr(Rdi, Rbx)
+    |> x64_call_stub(5)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_bind(epi)
+    |> sysv_epilogue(frame)
+
+  sys_syms = ["exit", "puts", "fflush", "write", "malloc", "free"]
+  gl_syms = [
+    "CGLChoosePixelFormat",
+    "CGLCreateContext",
+    "CGLSetCurrentContext",
+    "glGetString",
+    "glGenFramebuffers",
+    "glBindFramebuffer",
+    "glGenTextures",
+    "glBindTexture",
+    "glTexImage2D",
+    "glFramebufferTexture2D",
+    "glCheckFramebufferStatus",
+    "glCreateShader",
+    "glShaderSource",
+    "glCompileShader",
+    "glGetShaderiv",
+    "glCreateProgram",
+    "glAttachShader",
+    "glLinkProgram",
+    "glGetProgramiv",
+    "glUseProgram",
+    "glGenVertexArrays",
+    "glBindVertexArray",
+    "glViewport",
+    "glDrawArrays",
+    "glFinish",
+    "glReadPixels",
+  ]
+  (text, rodata) = x64_finish(b9, List.length(sys_syms) + List.length(gl_syms))
+  bin = emit_macho_dynamic(
+    False,
+    text,
+    rodata,
+    0,
+    "emela_gpu_shader_x64",
+    [
+      Dylib("/usr/lib/libSystem.B.dylib", sys_syms),
+      Dylib("/System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL", gl_syms),
+    ],
+    [],
+  )
+  verify_macho_invariants(bin, False)
+  bin
+}
+
+fn load_egl_proc(b: X64Asm, name_lbl: Int, slot_off: Int, epi: Int) -> X64Asm
+  fails AsmError {
+  b
+    |> x64_lea_rip(Rdi, name_lbl)
+    |> x64_call_stub(6)
+    |> sysv_abort_z64(Rax, 60, epi)
+    |> x64_mov_mr64(Rsp, slot_off, Rax)
+}
+
+pub fn emit_linux_x64_egl_shader(vs_src: String, fs_src: String, w: Int, h: Int) -> Bytes
+  fails AsmError | LinkerError | EglError {
+  px_bytes = w * h * 4
+  cfg_attrs = [
+    EGL_SURFACE_TYPE,
+    EGL_PBUFFER_BIT,
+    EGL_RED_SIZE,
+    8,
+    EGL_GREEN_SIZE,
+    8,
+    EGL_BLUE_SIZE,
+    8,
+    EGL_ALPHA_SIZE,
+    8,
+    EGL_RENDERABLE_TYPE,
+    EGL_OPENGL_BIT,
+    EGL_NONE,
+  ]
+  pb_attrs = [EGL_WIDTH, w, EGL_HEIGHT, h, EGL_NONE]
+  # OpenGL 4.3 Core Profile (major=4, minor=3, profile_mask=core(1))
+  ctx_attrs = [0x3098, 4, 0x30FB, 3, 0x30FD, 1, EGL_NONE]
+  validate_egl_int_attrs(cfg_attrs)
+  validate_egl_int_attrs(pb_attrs)
+  validate_egl_int_attrs(ctx_attrs)
+
+  b0 = x64_new()
+  (b1, c_plat) = x64_rodata(b0, cstr_bytes("eglGetPlatformDisplay"))
+  (b2, c_cfg) = x64_rodata(b1, u32s_le(cfg_attrs))
+  (b3, c_pb) = x64_rodata(b2, u32s_le(pb_attrs))
+  (b4, c_ctx) = x64_rodata(b3, u32s_le(ctx_attrs))
+  (b5, c_vs) = x64_rodata(b4, cstr_bytes(vs_src))
+  (b6, c_fs) = x64_rodata(b5, cstr_bytes(fs_src))
+  # Dynamic GL proc names (resolved via eglGetProcAddress stub 6)
+  (b7, n_gfb) = x64_rodata(b6, cstr_bytes("glGenFramebuffers"))
+  (b8, n_bfb) = x64_rodata(b7, cstr_bytes("glBindFramebuffer"))
+  (b9, n_fbtex) = x64_rodata(b8, cstr_bytes("glFramebufferTexture2D"))
+  (b10, n_cfb) = x64_rodata(b9, cstr_bytes("glCheckFramebufferStatus"))
+  (b11, n_cs) = x64_rodata(b10, cstr_bytes("glCreateShader"))
+  (b12, n_ss) = x64_rodata(b11, cstr_bytes("glShaderSource"))
+  (b13, n_comp) = x64_rodata(b12, cstr_bytes("glCompileShader"))
+  (b14, n_gsiv) = x64_rodata(b13, cstr_bytes("glGetShaderiv"))
+  (b15, n_cp) = x64_rodata(b14, cstr_bytes("glCreateProgram"))
+  (b16, n_att) = x64_rodata(b15, cstr_bytes("glAttachShader"))
+  (b17, n_lnk) = x64_rodata(b16, cstr_bytes("glLinkProgram"))
+  (b18, n_gpiv) = x64_rodata(b17, cstr_bytes("glGetProgramiv"))
+  (b19, n_use) = x64_rodata(b18, cstr_bytes("glUseProgram"))
+  (b20, n_gvao) = x64_rodata(b19, cstr_bytes("glGenVertexArrays"))
+  (b21, n_bvao) = x64_rodata(b20, cstr_bytes("glBindVertexArray"))
+  (b22, main_lbl) = x64_label(b21)
+  (b23, try_def) = x64_label(b22)
+  (b24, have_dpy) = x64_label(b23)
+  (b25, fb_ok) = x64_label(b24)
+  (b26, epi) = x64_label(b25)
+
+  # Stubs: 0=exit, 1=puts, 2=fflush, 3=write, 4=malloc, 5=free, 6=eglGetProcAddress,
+  # 7=eglGetDisplay, 8=eglInitialize, 9=eglBindAPI, 10=eglChooseConfig, 11=eglCreateContext,
+  # 12=eglCreatePbufferSurface, 13=eglMakeCurrent, 14=glGetString, 15=glGenTextures,
+  # 16=glBindTexture, 17=glTexImage2D, 18=glViewport, 19=glDrawArrays, 20=glFinish, 21=glReadPixels
+  # Frame 248B (8+48+248=304, 16B aligned):
+  # [rsp+0..23]=stack args, 32=src_ptr, 40=cfg, 48=num_cfg, 52=fbo, 56=tex, 60=vao, 64=ok, 72=dpy, 80=surf
+  # [rsp+96..215]=15 GL function pointers
+  frame = 248
+  b27 = b26
+    |> x64_call_lbl(main_lbl)
+    |> x64_mov_rr32(Rdi, Rax)
+    |> x64_call_stub(0)
+    |> x64_bind(main_lbl)
+  b28 = sysv_prologue(b27, frame)
+  b29 = b28
+    |> x64_lea_rip(Rdi, c_plat)
+    |> x64_call_stub(6)
+    |> x64_test_rr64(Rax, Rax)
+    |> x64_je(try_def)
+    |> x64_mov_imm32(Rdi, EGL_PLATFORM_SURFACELESS_MESA)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_call_reg(Rax)
+    |> x64_test_rr64(Rax, Rax)
+    |> x64_jne(have_dpy)
+    |> x64_bind(try_def)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_call_stub(7)
+    |> x64_bind(have_dpy)
+    |> sysv_abort_z64(Rax, 70, epi)
+    |> x64_mov_mr64(Rsp, 72, Rax)
+    |> x64_mov_rr(Rdi, Rax)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_call_stub(8)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_imm32(Rdi, EGL_OPENGL_API)
+    |> x64_call_stub(9)
+    |> x64_mov_rm64(Rdi, Rsp, 72)
+    |> x64_lea_rip(Rsi, c_cfg)
+    |> x64_lea_disp(Rdx, Rsp, 40)
+    |> x64_mov_imm32(Rcx, 1)
+    |> x64_lea_disp(Reg8, Rsp, 48)
+    |> x64_call_stub(10)
+    |> x64_mov_rm32(Rax, Rsp, 48)
+    |> sysv_abort_z64(Rax, 71, epi)
+    |> x64_mov_rm64(Rdi, Rsp, 72)
+    |> x64_mov_rm64(Rsi, Rsp, 40)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_rip(Rcx, c_ctx)
+    |> x64_call_stub(11)
+    |> sysv_abort_z64(Rax, 72, epi)
+    |> x64_mov_rr(Reg15, Rax)
+    |> x64_mov_rm64(Rdi, Rsp, 72)
+    |> x64_mov_rm64(Rsi, Rsp, 40)
+    |> x64_lea_rip(Rdx, c_pb)
+    |> x64_call_stub(12)
+    |> sysv_abort_z64(Rax, 73, epi)
+    |> x64_mov_mr64(Rsp, 80, Rax)
+    |> x64_mov_rm64(Rdi, Rsp, 72)
+    |> x64_mov_rr(Rsi, Rax)
+    |> x64_mov_rr(Rdx, Rax)
+    |> x64_mov_rr(Rcx, Reg15)
+    |> x64_call_stub(13)
+    |> x64_mov_imm32(Rdi, 0x1F01)
+    |> x64_call_stub(14)
+    |> sysv_abort_z64(Rax, 74, epi)
+    |> x64_mov_rr(Rdi, Rax)
+    |> x64_call_stub(1)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_call_stub(2)
+    # Resolve 15 GL procs
+    |> load_egl_proc(n_gfb, 96, epi)
+    |> load_egl_proc(n_bfb, 104, epi)
+    |> load_egl_proc(n_fbtex, 112, epi)
+    |> load_egl_proc(n_cfb, 120, epi)
+    |> load_egl_proc(n_cs, 128, epi)
+    |> load_egl_proc(n_ss, 136, epi)
+    |> load_egl_proc(n_comp, 144, epi)
+    |> load_egl_proc(n_gsiv, 152, epi)
+    |> load_egl_proc(n_cp, 160, epi)
+    |> load_egl_proc(n_att, 168, epi)
+    |> load_egl_proc(n_lnk, 176, epi)
+    |> load_egl_proc(n_gpiv, 184, epi)
+    |> load_egl_proc(n_use, 192, epi)
+    |> load_egl_proc(n_gvao, 200, epi)
+    |> load_egl_proc(n_bvao, 208, epi)
+    # FBO + RGBA8 texture
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 52)
+    |> x64_mov_rm64(Rax, Rsp, 96)
+    |> x64_call_reg(Rax)
+    |> x64_mov_imm32(Rdi, 0x8D40)
+    |> x64_mov_rm32(Rsi, Rsp, 52)
+    |> x64_mov_rm64(Rax, Rsp, 104)
+    |> x64_call_reg(Rax)
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 56)
+    |> x64_call_stub(15)
+    |> x64_mov_imm32(Rdi, 0x0DE1)
+    |> x64_mov_rm32(Rsi, Rsp, 56)
+    |> x64_call_stub(16)
+    |> x64_mov_imm64(Rax, 0x1908, 0)
+    |> x64_mov_mr64(Rsp, 0, Rax)
+    |> x64_mov_imm64(Rax, 0x1401, 0)
+    |> x64_mov_mr64(Rsp, 8, Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 16, Rax)
+    |> x64_mov_imm32(Rdi, 0x0DE1)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, 0x8058)
+    |> x64_mov_imm32(Rcx, w)
+    |> x64_mov_imm32(Reg8, h)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_stub(17)
+    |> x64_mov_imm32(Rdi, 0x8D40)
+    |> x64_mov_imm32(Rsi, 0x8CE0)
+    |> x64_mov_imm32(Rdx, 0x0DE1)
+    |> x64_mov_rm32(Rcx, Rsp, 56)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_mov_rm64(Rax, Rsp, 112)
+    |> x64_call_reg(Rax)
+    |> x64_mov_imm32(Rdi, 0x8D40)
+    |> x64_mov_rm64(Rax, Rsp, 120)
+    |> x64_call_reg(Rax)
+    |> x64_cmp_r32_imm(Rax, 0x8CD5)
+    |> x64_je(fb_ok)
+    |> x64_mov_imm32(Rax, 14)
+    |> x64_jmp(epi)
+    |> x64_bind(fb_ok)
+    # Compile VS
+    |> x64_mov_imm32(Rdi, 0x8B31)
+    |> x64_mov_rm64(Rax, Rsp, 128)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rr32(Reg12, Rax)
+    |> x64_lea_rip(Rax, c_vs)
+    |> x64_mov_mr64(Rsp, 32, Rax)
+    |> x64_mov_rr32(Rdi, Reg12)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_lea_disp(Rdx, Rsp, 32)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_mov_rm64(Rax, Rsp, 136)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rr32(Rdi, Reg12)
+    |> x64_mov_rm64(Rax, Rsp, 144)
+    |> x64_call_reg(Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr32(Rsp, 64, Rax)
+    |> x64_mov_rr32(Rdi, Reg12)
+    |> x64_mov_imm32(Rsi, 0x8B81)
+    |> x64_lea_disp(Rdx, Rsp, 64)
+    |> x64_mov_rm64(Rax, Rsp, 152)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rm32(Rax, Rsp, 64)
+    |> sysv_abort_z64(Rax, 21, epi)
+    # Compile FS
+    |> x64_mov_imm32(Rdi, 0x8B30)
+    |> x64_mov_rm64(Rax, Rsp, 128)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rr32(Reg13, Rax)
+    |> x64_lea_rip(Rax, c_fs)
+    |> x64_mov_mr64(Rsp, 32, Rax)
+    |> x64_mov_rr32(Rdi, Reg13)
+    |> x64_mov_imm32(Rsi, 1)
+    |> x64_lea_disp(Rdx, Rsp, 32)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_mov_rm64(Rax, Rsp, 136)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rr32(Rdi, Reg13)
+    |> x64_mov_rm64(Rax, Rsp, 144)
+    |> x64_call_reg(Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr32(Rsp, 64, Rax)
+    |> x64_mov_rr32(Rdi, Reg13)
+    |> x64_mov_imm32(Rsi, 0x8B81)
+    |> x64_lea_disp(Rdx, Rsp, 64)
+    |> x64_mov_rm64(Rax, Rsp, 152)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rm32(Rax, Rsp, 64)
+    |> sysv_abort_z64(Rax, 22, epi)
+    # Link program
+    |> x64_mov_rm64(Rax, Rsp, 160)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rr32(Reg14, Rax)
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_mov_rr32(Rsi, Reg12)
+    |> x64_mov_rm64(Rax, Rsp, 168)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_mov_rr32(Rsi, Reg13)
+    |> x64_mov_rm64(Rax, Rsp, 168)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_mov_rm64(Rax, Rsp, 176)
+    |> x64_call_reg(Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr32(Rsp, 64, Rax)
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_mov_imm32(Rsi, 0x8B82)
+    |> x64_lea_disp(Rdx, Rsp, 64)
+    |> x64_mov_rm64(Rax, Rsp, 184)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rm32(Rax, Rsp, 64)
+    |> sysv_abort_z64(Rax, 23, epi)
+    # Draw fullscreen triangle into FBO
+    |> x64_mov_rr32(Rdi, Reg14)
+    |> x64_mov_rm64(Rax, Rsp, 192)
+    |> x64_call_reg(Rax)
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 60)
+    |> x64_mov_rm64(Rax, Rsp, 200)
+    |> x64_call_reg(Rax)
+    |> x64_mov_rm32(Rdi, Rsp, 60)
+    |> x64_mov_rm64(Rax, Rsp, 208)
+    |> x64_call_reg(Rax)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, w)
+    |> x64_mov_imm32(Rcx, h)
+    |> x64_call_stub(18)
+    |> x64_mov_imm32(Rdi, 4)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, 3)
+    |> x64_call_stub(19)
+    |> x64_call_stub(20)
+    # malloc(px_bytes), glReadPixels, write_all, free
+    |> x64_mov_imm64(Rdi, px_bytes, 0)
+    |> x64_call_stub(4)
+    |> sysv_abort_z64(Rax, 24, epi)
+    |> x64_mov_rr(Rbx, Rax)
+    |> x64_mov_mr64(Rsp, 0, Rbx)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, w)
+    |> x64_mov_imm32(Rcx, h)
+    |> x64_mov_imm32(Reg8, 0x1908)
+    |> x64_mov_imm32(Reg9, 0x1401)
+    |> x64_call_stub(21)
+    |> x64_mov_rr(Reg12, Rbx)
+    |> x64_mov_imm64(Reg13, px_bytes, 0)
+    |> sysv_write_all_fd1(3, epi)
+    |> x64_mov_rr(Rdi, Rbx)
+    |> x64_call_stub(5)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_bind(epi)
+    |> sysv_epilogue(frame)
+
+  syms = [
+    "exit",
+    "puts",
+    "fflush",
+    "write",
+    "malloc",
+    "free",
+    "eglGetProcAddress",
+    "eglGetDisplay",
+    "eglInitialize",
+    "eglBindAPI",
+    "eglChooseConfig",
+    "eglCreateContext",
+    "eglCreatePbufferSurface",
+    "eglMakeCurrent",
+    "glGetString",
+    "glGenTextures",
+    "glBindTexture",
+    "glTexImage2D",
+    "glViewport",
+    "glDrawArrays",
+    "glFinish",
+    "glReadPixels",
+  ]
+  (text, rodata) = x64_finish(b29, List.length(syms))
+  bin = emit_elf64_dynamic(
+    False,
+    "/lib64/ld-linux-x86-64.so.2",
+    ["libc.so.6", "libEGL.so.1", "libGL.so.1"],
+    syms,
+    text,
+    rodata,
+    0,
+  )
+  verify_elf64_invariants(bin, False)
+  bin
+}
