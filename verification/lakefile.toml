@@ -1,0 +1,10 @@
+name = "emela-gpu-kernels"
+version = "0.1.0"
+defaultTargets = ["GpuKernelProof"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "GpuKernelProof"

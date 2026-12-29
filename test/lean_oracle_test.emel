@@ -1,0 +1,78 @@
+# Differential tests cross-checking `GpuKernels.Oracle` (the exact 64-lane CPU oracles
+# used to validate real-hardware GPU kernels across Intel, AMD, NVIDIA, and Apple GPUs)
+# against the Lean 4 proved models extracted via `Allianaab2m/leanfran-emela` (`LeanOracle`).
+
+import LeanOracle
+import Oracle.{BitonicSortU32, PrefixScanU32, ReduceSumU32, kernel_expected_words}
+
+fn is_non_decreasing(xs: List[Int]) -> Bool {
+  xs match {
+    []          -> True
+    [_]         -> True
+    [a, b, ..r] -> a <= b && is_non_decreasing([b, ..r])
+  }
+}
+
+@test
+fn gpu_reduce_sum_oracle_matches_lean_proof() {
+  # Exact 64-lane input used by `ReduceSumU32` on real GPUs: (i + 1)^2 for i in 0..64.
+  xs = List.map(List.range(0, 64), |i| (i + 1) * (i + 1))
+  lean_total = LeanOracle.reduce_sum(xs)
+  oracle_words = kernel_expected_words(ReduceSumU32)
+  assert lean_total == 89440
+  assert (List.get(oracle_words, 0) |> Option.or(-1)) == lean_total
+  assert (List.get(oracle_words, 6) |> Option.or(-1)) == lean_total
+}
+
+@test
+fn gpu_prefix_scan_oracle_matches_lean_proof() {
+  # Exact 64-lane input used by `PrefixScanU32` on real GPUs: (i % 7) + 1 for i in 0..64.
+  xs = List.map(List.range(0, 64), |i| (i % 7) + 1)
+  lean_scanned = LeanOracle.prefix_scan(xs)
+  oracle_words = kernel_expected_words(PrefixScanU32)
+  assert oracle_words == lean_scanned
+  assert List.length(lean_scanned) == 64
+  assert is_non_decreasing(lean_scanned)
+  assert (List.get(lean_scanned, 63) |> Option.or(-1)) == LeanOracle.reduce_sum(xs)
+}
+
+@test
+fn gpu_bitonic_sort_oracle_matches_lean_proof() {
+  # Exact 64-lane input used by `BitonicSortU32` on real GPUs.
+  xs = List.map(List.range(0, 64), |i| ((i * 37 + 13) % 64) * 100 + i)
+  lean_sorted = LeanOracle.sort(xs)
+  oracle_words = kernel_expected_words(BitonicSortU32)
+  assert oracle_words == lean_sorted
+  assert List.length(lean_sorted) == 64
+  assert is_non_decreasing(lean_sorted)
+  assert LeanOracle.reduce_sum(lean_sorted) == LeanOracle.reduce_sum(xs)
+}
+
+@test
+fn lean_gpu_oracles_satisfy_edge_invariants() {
+  cases = [
+    [],
+    [0],
+    [42],
+    [5, 1, 5, 1, 0, 5],
+    [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1],
+    [1000, 0, 250, 250, 750, 1, 999],
+  ]
+  List.each(cases, |xs| {
+    n = List.length(xs)
+    scanned = LeanOracle.prefix_scan(xs)
+    sorted = LeanOracle.sort(xs)
+    total = LeanOracle.reduce_sum(xs)
+
+    assert List.length(scanned) == n
+    assert is_non_decreasing(scanned)
+    if n > 0 {
+      assert (List.get(scanned, n - 1) |> Option.or(-1)) == total
+    }
+
+    assert List.length(sorted) == n
+    assert is_non_decreasing(sorted)
+    assert LeanOracle.reduce_sum(sorted) == total
+    assert LeanOracle.sort(sorted) == sorted
+  })
+}
