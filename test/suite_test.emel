@@ -103,6 +103,7 @@ fn all_thirteen_gpu_backends_pass_container_verifiers() {
 
   m_sh_a64 = emit_macos_arm64_cgl_shader(vs, fs, 256, 256)
   verify_macho_invariants(m_sh_a64, True)
+  check_arm_shader_args(m_sh_a64)
   m_sh_x64 = emit_macos_x64_cgl_shader(vs, fs, 256, 256)
   verify_macho_invariants(m_sh_x64, False)
   l_sh = emit_linux_x64_egl_shader(vs, fs, 256, 256)
@@ -116,6 +117,7 @@ fn all_thirteen_gpu_backends_pass_container_verifiers() {
   verify_elf64_invariants(l_ocl, False)
   w_ocl0 = emit_windows_x64_opencl(emit_opencl_c(SaxpyF32), init, 0)
   verify_pe32_invariants(w_ocl0)
+  check_opencl_args(m_ocl, l_ocl, w_ocl0)
   w_ocl1 = emit_windows_x64_opencl(emit_opencl_c(SaxpyF32), init, 1)
   verify_pe32_invariants(w_ocl1)
   m_mtl = emit_macos_arm64_metal(emit_metal_msl(SaxpyF32), init)
@@ -126,6 +128,64 @@ fn all_thirteen_gpu_backends_pass_container_verifiers() {
   verify_pe32_invariants(w_d3d)
   l_vk = emit_linux_x64_vulkan_compute(spv, kernel_init_bytes(BitonicSortU32))
   verify_elf64_invariants(l_vk, False)
+  check_vulkan_stores(l_vk)
   w_vk = emit_windows_x64_vulkan_compute(spv, kernel_init_bytes(BitonicSortU32))
   verify_pe32_invariants(w_vk)
+  check_vulkan_stores(w_vk)
+}
+
+# Both Vulkan hosts use R15 for the arena. Check the x86-64 instructions
+# that initialize Vulkan 1.0 structures, including the 64-bit pointer fields.
+fn check_vulkan_stores(image: Bytes) {
+  code = Bytes.to_hex(image)
+  # mov eax,imm32 / mov [r15+disp32],eax
+  # VkBufferCreateInfo.sType (12), VkDescriptorSetLayoutBinding.descriptorType (storage buffer)
+  assert String.contains(code, "b80c000000418987e00b0000")
+  assert String.contains(code, "b807000000418987c40c0000")
+  # VkDescriptorBufferInfo.range = 1024, VkCommandBufferAllocateInfo.commandBufferCount = 1
+  assert String.contains(code, "b800040000418987800e0000")
+  assert String.contains(code, "b8010000004189872c0f0000")
+  # VkSubmitInfo.sType = 4, commandBufferCount = 1
+  assert String.contains(code, "b804000000418987600f0000")
+  assert String.contains(code, "b801000000418987880f0000")
+  # lea rax,[r15+disp32] / mov [r15+disp32],rax
+  # VkInstanceCreateInfo.pApplicationInfo, VkPipelineLayoutCreateInfo.pSetLayouts,
+  # VkSubmitInfo.pCommandBuffers
+  assert String.contains(code, "498d870000000049898758000000")
+  assert String.contains(code, "498d87000d0000498987380d0000")
+  assert String.contains(code, "498d87300f0000498987900f0000")
+}
+
+# AAPCS64 argument sequences independently encoded with clang -cc1as.
+fn check_arm_shader_args(image: Bytes) {
+  code = Bytes.to_hex(image)
+  # glGetShaderiv(vertex, GL_COMPILE_STATUS, sp + 48)
+  assert String.contains(code, "e00313aa217091d2e2c30091")
+  # glShaderSource(fragment, 1, sp + 8, NULL)
+  assert String.contains(code, "e00314aa210080d2e2230091030080d2")
+  # glDrawArrays(GL_TRIANGLES, 0, 3)
+  assert String.contains(code, "800080d2010080d2620080d2")
+}
+
+fn check_opencl_args(arm: Bytes, linux: Bytes, windows: Bytes) {
+  code = Bytes.to_hex(arm)
+  # clGetPlatformIDs(1, sp + 8, sp + 24)
+  assert String.contains(code, "200080d2e1230091e2630091")
+  # clGetDeviceInfo(dev, CL_DEVICE_NAME, 128, sp + 112, NULL)
+  assert String.contains(code, "e00b40f9610582d2021080d2e3c30191040080d2")
+  # Save source pointer, then clCreateProgramWithSource(ctx, 1, &src, NULL, &err).
+  assert String.contains(code, "e82b00f9e01740f9210080d2e2430191030080d2e4830091")
+  # Global and local work sizes, then a blocking 1024-byte read with no events.
+  assert String.contains(code, "e82f00f9e83300f9ff0300f9")
+  assert String.contains(
+    code,
+    "ff0300f9e01b40f9e12740f9220080d2030080d2048080d2e5c30391060080d2070080d2",
+  )
+  # SysV: CL_DEVICE_NAME in ESI, buffer size in RDX.
+  assert String.contains(Bytes.to_hex(linux), "be2b10000048ba8000000000000000")
+  # Win64: clCreateBuffer flags in RDX and size in R8, then clSetKernelArg
+  # with sizeof(cl_mem) in R8 and the address of the handle in R9.
+  win = Bytes.to_hex(windows)
+  assert String.contains(win, "48ba210000000000000049b80004000000000000")
+  assert String.contains(win, "49b808000000000000004c8d8c24b8000000")
 }

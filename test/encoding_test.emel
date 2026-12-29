@@ -1,0 +1,176 @@
+import AsmUtil.{a64_write_all_fd1, x64_and_r32_imm32, x64_sub_rr64}
+import Cabi.Asm.{
+  Reg8,
+  Reg9,
+  Reg10,
+  a64_new,
+  a64_label,
+  a64_bind,
+  a64_finish,
+  x64_new,
+  x64_finish,
+  read_u32_le,
+  u32,
+  zeros,
+}
+import Cabi.Linker.{LinkerError}
+import EmitVulkan.{emit_linux_x64_vulkan_compute, emit_windows_x64_vulkan_compute}
+import Oracle.{
+  Matmul8x8F32,
+  ReduceSumU32,
+  PrefixScanU32,
+  Conv2dSobelU32,
+  BitonicSortU32,
+  all_kernels,
+  kernel_init_bytes,
+  kernel_expected_words,
+}
+import Spirv.{emit_spirv}
+import Std.Bytes.{Bytes}
+
+# SPIR-V 1.0 binary form: high 16 bits count the whole instruction.
+# Walk instruction boundaries so a literal cannot stand in for an opcode.
+fn instructions(b: Bytes, pos: Int, acc: List[List[Int]]) -> List[List[Int]] {
+  if pos == Bytes.size(b) {
+    acc
+  } else {
+    head = read_u32_le(b, pos)
+    count = Int.shift_right_unsigned(head, 16)
+    assert count > 0 && pos + 4 * count <= Bytes.size(b)
+    args = List.map(List.range(1, count), |i| read_u32_le(b, pos + 4 * i))
+    instructions(b, pos + 4 * count, [[Int.bit_and(head, 65535), ..args], ..acc])
+  }
+}
+
+fn has_op(ops: List[List[Int]], op: List[Int]) -> Bool {
+  List.any(ops, |xs| xs == op)
+}
+
+@test
+fn spirv_compute_interface_and_storage_classes() {
+  # Use the assembler's fixed ID table. "main" needs a whole zero word after it.
+  List.each(all_kernels(), |k| {
+    ops = instructions(emit_spirv(k), 20, [])
+    assert has_op(ops, [17, 1])
+    assert has_op(ops, [14, 0, 1])
+    assert has_op(ops, [15, 5, 1, 0x6E69616D, 0, 24])
+    assert has_op(ops, [16, 1, 17, 64, 1, 1])
+    assert has_op(ops, [71, 24, 11, 28])
+    assert has_op(ops, [71, 25, 34, 0])
+    assert has_op(ops, [71, 25, 33, 0])
+    assert has_op(ops, [56])
+  })
+
+  # A shared array of 64 uints, Workgroup scope, AcquireRelease | WorkgroupMemory.
+  List.each([ReduceSumU32, PrefixScanU32, BitonicSortU32], |k| {
+    ops = instructions(emit_spirv(k), 20, [])
+    assert has_op(ops, [43, 5, 35, 64])
+    assert has_op(ops, [28, 19, 5, 35])
+    assert has_op(ops, [32, 20, 4, 19])
+    assert has_op(ops, [59, 20, 26, 4])
+    assert has_op(ops, [43, 5, 30, 2])
+    assert has_op(ops, [43, 5, 38, 0x108])
+    assert has_op(ops, [224, 30, 30, 38])
+  })
+  scan = instructions(emit_spirv(PrefixScanU32), 20, [])
+  assert has_op(scan, [59, 20, 27, 4])
+  assert List.any(
+    scan,
+    |op| op match {
+      [174, 4, _, _, _] -> True
+      _                 -> False
+    },
+  )
+  sort = instructions(emit_spirv(BitonicSortU32), 20, [])
+  assert has_op(sort, [59, 22, 50, 7])
+  assert has_op(sort, [59, 22, 51, 7])
+
+  # Sobel reads uints, then clamps signed coordinates with OpSGreaterThan.
+  sobel = instructions(emit_spirv(Conv2dSobelU32), 20, [])
+  assert has_op(sobel, [29, 11, 5])
+  assert has_op(sobel, [71, 11, 6, 4])
+  assert has_op(sobel, [43, 6, 41, 2])
+  assert List.any(
+    sobel,
+    |op| op match {
+      [173, 4, _, _, 42] -> True
+      _                  -> False
+    },
+  )
+}
+
+@test
+fn compute_input_words_and_matrix_products() {
+  # A[1,2] = 2, B[1,1] = -1. Every B column is (-2,-1,0,1,2,-2,-1,0).
+  mat = kernel_init_bytes(Matmul8x8F32)
+  assert read_u32_le(mat, 10 * 4) == 0x40000000
+  assert read_u32_le(mat, 73 * 4) == u32(0xBF80, 0)
+  products = kernel_expected_words(Matmul8x8F32)
+  assert List.get(products, 0) == Some(0x40400000)
+  assert List.get(products, 31) == Some(0x41900000)
+  assert read_u32_le(kernel_init_bytes(ReduceSumU32), 63 * 4) == 4096
+  assert read_u32_le(kernel_init_bytes(BitonicSortU32), 4) == 5001
+}
+
+@test
+fn write_loop_and_extended_register_encodings() {
+  # Independently assembled with clang -cc1as -show-encoding.
+  # The write stub and epilogue both follow the 48-byte loop.
+  (b, epi) = a64_label(a64_new())
+  (arm, _) = a64_finish(b |> a64_write_all_fd1(0, epi) |> a64_bind(epi), 1)
+  # cbz w22,done / mov x0,1 / mov x1,x21 / mov x2,x22 / bl stub
+  # cmp x0,0 / b.gt progress / mov x0,99 / b epi
+  # add x21,x21,x0 / sub x22,x22,x0 / b loop
+  assert Bytes.to_hex(arm)
+    == "96010034200080d2e10315aae20316aa080000941f0000f16c000054600c80d204000014b502008bd60200cbf5ffff17"
+  x = x64_new() |> x64_sub_rr64(Reg9, Reg10) |> x64_and_r32_imm32(Reg8, 0x12345678)
+  (text, _) = x64_finish(x, 0)
+  assert Bytes.to_hex(text) == "4d29d14181e078563412"
+}
+
+@test
+fn vulkan_rejects_misaligned_modules_and_wrong_buffer_sizes() {
+  init = kernel_init_bytes(PrefixScanU32)
+  spv = emit_spirv(PrefixScanU32)
+  List.each([0, 1, 2, 3, Bytes.size(spv) - 1], |n| {
+    bad = Bytes.slice(spv, 0, n)
+    linux = Some(emit_linux_x64_vulkan_compute(bad, init)) escape {
+      LinkerError("BAD_SPIRV", _) -> None
+    }
+    win = Some(emit_windows_x64_vulkan_compute(bad, init)) escape {
+      LinkerError("BAD_SPIRV", _) -> None
+    }
+    assert Option.is_none(linux)
+    assert Option.is_none(win)
+  })
+  List.each([1023, 1025], |n| {
+    linux = Some(emit_linux_x64_vulkan_compute(spv, zeros(n))) escape {
+      LinkerError("BAD_BUF_SIZE", _) -> None
+    }
+    win = Some(emit_windows_x64_vulkan_compute(spv, zeros(n))) escape {
+      LinkerError("BAD_BUF_SIZE", _) -> None
+    }
+    assert Option.is_none(linux)
+    assert Option.is_none(win)
+  })
+}
+
+@test
+fn sobel_matches_separable_filters_and_sort_preserves_the_permutation() {
+  # For the central 4x4 square, convolving a single row of the unit
+  # mask with [1,2,1] and [-1,0,1] gives these two symmetric profiles.
+  smooth = [0, 1, 3, 4, 4, 3, 1, 0]
+  slope = [0, 1, 1, 0, 0, 1, 1, 0]
+  edges = kernel_expected_words(Conv2dSobelU32)
+  sorted = kernel_expected_words(BitonicSortU32)
+  List.each(List.range(0, 64), |i| {
+    x = i % 8
+    y = i / 8
+    gx = (List.get(slope, x) |> Option.or(0)) * (List.get(smooth, y) |> Option.or(0))
+    gy = (List.get(slope, y) |> Option.or(0)) * (List.get(smooth, x) |> Option.or(0))
+    assert List.get(edges, i) == Some(180 * (gx + gy))
+    # 45 is the inverse of 37 mod 64. Recover the original lane from the key.
+    lane = (45 * (i + 64 - 13)) % 64
+    assert List.get(sorted, i) == Some(100 * i + lane)
+  })
+}
