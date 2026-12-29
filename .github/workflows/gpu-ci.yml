@@ -1,0 +1,324 @@
+name: GPU Real-Hardware CI
+
+# Emits pure-Emela compute kernels, SPIR-V 1.0 binaries, and GLSL 410 Core fragment
+# shaders on a GitHub-hosted runner, then verifies them on the owner's self-hosted
+# Tailscale GPU runners (Intel Iris Xe, AMD Radeon RX Vega 6, NVIDIA RTX 4090).
+# Never triggered by pull_request.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-emit:
+    name: Build emela & emit GPU binaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Nyanziba/emela (feat/target-asm)
+        uses: actions/checkout@v4
+        with:
+          repository: Nyanziba/emela
+          ref: feat/target-asm
+          path: emela
+
+      - name: Checkout Nyanziba/emela-cabi
+        uses: actions/checkout@v4
+        with:
+          repository: Nyanziba/emela-cabi
+          path: emela-cabi
+
+      - name: Checkout Nyanziba/emela-gpu-kernels
+        uses: actions/checkout@v4
+        with:
+          path: emela-gpu-kernels
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: emela
+          shared-key: emela-gpu-ci-cli
+
+      - name: Build emela CLI
+        run: cargo build --manifest-path emela/Cargo.toml -p emela-cli --locked
+
+      - name: Check, test, and build emela-gpu-kernels (JS)
+        working-directory: emela-gpu-kernels
+        run: |
+          set -euo pipefail
+          EMELA="$GITHUB_WORKSPACE/emela/target/debug/emela"
+          "$EMELA" check
+          "$EMELA" test --target js
+          "$EMELA" build --target js
+
+      - name: Emit compute binaries, shader binaries, SPIR-V, and CPU oracles
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+
+          ws = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
+          js_main = ws / "emela-gpu-kernels" / "target" / "emela" / "js" / "main.mjs"
+          dist = ws / "dist"
+          (dist / "spirv").mkdir(parents=True, exist_ok=True)
+
+          kernels = [
+              "saxpy_f32",
+              "matmul_8x8_f32",
+              "reduce_sum_u32",
+              "prefix_scan_u32",
+              "conv2d_sobel_u32",
+              "bitonic_sort_u32",
+          ]
+          shaders = ["mandelbrot", "raymarch_sdf", "voronoi_plasma", "julia_orbit"]
+          linux_compute = ["linux-x64-egl-compute", "linux-x64-opencl", "linux-x64-vulkan"]
+          win_compute = [
+              "windows-x64-cuda",
+              "windows-x64-d3d11",
+              "windows-x64-opencl-0",
+              "windows-x64-opencl-1",
+              "windows-x64-vulkan",
+          ]
+
+          oracles = {}
+          for k in kernels:
+              s = subprocess.run(["node", str(js_main), "oracle", k], text=True, capture_output=True, check=True).stdout.strip()
+              words = [int(x) & 0xFFFFFFFF for x in s.split(",")]
+              oracles[k] = {
+                  "words": words,
+                  "hex": "".join(f"{w:08x}" for w in words),
+              }
+              spv_hex = subprocess.run(["node", str(js_main), "spirv", k], text=True, capture_output=True, check=True).stdout.strip()
+              (dist / "spirv" / f"{k}.spv").write_bytes(bytes.fromhex(spv_hex))
+          (dist / "oracles.json").write_text(json.dumps(oracles, indent=2) + "\n")
+
+          for be in linux_compute:
+              out_dir = dist / "linux" / be
+              out_dir.mkdir(parents=True, exist_ok=True)
+              for k in kernels:
+                  hx = subprocess.run(["node", str(js_main), "emit", be, k], text=True, capture_output=True, check=True).stdout.strip()
+                  dst = out_dir / k
+                  dst.write_bytes(bytes.fromhex(hx))
+                  dst.chmod(0o755)
+
+          sh_dir = dist / "linux" / "linux-x64-egl-shader"
+          sh_dir.mkdir(parents=True, exist_ok=True)
+          for sh in shaders:
+              hx = subprocess.run(["node", str(js_main), "emit", "linux-x64-egl-shader", sh], text=True, capture_output=True, check=True).stdout.strip()
+              dst = sh_dir / sh
+              dst.write_bytes(bytes.fromhex(hx))
+              dst.chmod(0o755)
+
+          for be in win_compute:
+              out_dir = dist / "windows" / be
+              out_dir.mkdir(parents=True, exist_ok=True)
+              for k in kernels:
+                  hx = subprocess.run(["node", str(js_main), "emit", be, k], text=True, capture_output=True, check=True).stdout.strip()
+                  (out_dir / f"{k}.exe").write_bytes(bytes.fromhex(hx))
+
+          print("Emitted 60 compute binaries, 4 linux EGL shader binaries, 6 SPIR-V modules, and oracles.json")
+          PY
+
+      - name: Upload emitted GPU binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-binaries
+          path: dist
+          if-no-files-found: error
+          retention-days: 3
+
+  gpu-intel-iris-xe:
+    name: Intel Iris Xe GT2 (fujitsu-runner)
+    needs: [build-and-emit]
+    if: github.repository_owner == 'Nyanziba' && github.actor == 'Nyanziba' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, linux, x64, intel-iris-xe]
+    steps:
+      - name: Download GPU binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: gpu-binaries
+          path: dist
+
+      - name: Validate SPIR-V 1.0 and run Intel Iris Xe compute & shaders
+        shell: bash
+        run: |
+          set -euo pipefail
+          for spv in dist/spirv/*.spv; do
+            /usr/bin/spirv-val --target-env vulkan1.0 "$spv"
+            echo "VALID SPIR-V: $spv"
+          done
+          python3 - <<'PY'
+          import json, os, pathlib, struct, subprocess
+
+          dist = pathlib.Path("dist")
+          oracles = json.loads((dist / "oracles.json").read_text())
+          kernels = list(oracles.keys())
+          shaders = ["mandelbrot", "raymarch_sdf", "voronoi_plasma", "julia_orbit"]
+          backends = ["linux-x64-egl-compute", "linux-x64-opencl", "linux-x64-vulkan"]
+
+          passed = 0
+          total = 0
+          for be in backends:
+              for k in kernels:
+                  binp = dist / "linux" / be / k
+                  os.chmod(binp, 0o755)
+                  r = subprocess.run([str(binp)], capture_output=True, check=True)
+                  nl = r.stdout.index(b"\n")
+                  dev = r.stdout[:nl].decode("utf-8", "replace").strip()
+                  payload = r.stdout[nl + 1 :]
+                  assert len(payload) == 1024, f"{be}/{k}: bad len {len(payload)} dev={dev!r}"
+                  words = list(struct.unpack("<256I", payload))
+                  exp = oracles[k]["words"]
+                  ok = words[128 : 128 + len(exp)] == exp
+                  assert ok, f"{be}/{k}: mismatch on {dev!r}"
+                  assert "intel" in dev.lower(), f"{be}/{k}: unexpected non-Intel device {dev!r}"
+                  print(f"PASS intel:{be} {k}: dev={dev!r} EXACT")
+                  passed += 1
+                  total += 1
+
+          for sh in shaders:
+              binp = dist / "linux" / "linux-x64-egl-shader" / sh
+              os.chmod(binp, 0o755)
+              r = subprocess.run([str(binp)], capture_output=True, check=True)
+              nl = r.stdout.index(b"\n")
+              dev = r.stdout[:nl].decode("utf-8", "replace").strip()
+              rgba = r.stdout[nl + 1 :]
+              assert len(rgba) == 262144, f"shader/{sh}: bad len {len(rgba)} dev={dev!r}"
+              assert "intel" in dev.lower(), f"shader/{sh}: unexpected non-Intel renderer {dev!r}"
+              print(f"PASS intel:egl-shader {sh}: dev={dev!r} 262144 B RGBA")
+              passed += 1
+              total += 1
+
+          print(f"INTEL SCORECARD: {passed}/{total} PASS")
+          PY
+
+  gpu-amd-vega6:
+    name: AMD Radeon RX Vega 6 (nyanziba-thinkcenture)
+    needs: [build-and-emit]
+    if: github.repository_owner == 'Nyanziba' && github.actor == 'Nyanziba' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, linux, x64, amd-vega6]
+    steps:
+      - name: Download GPU binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: gpu-binaries
+          path: dist
+
+      - name: Run AMD Vega 6 compute & shaders as non-root (render,video)
+        shell: bash
+        run: |
+          set -euo pipefail
+          id
+          python3 - <<'PY'
+          import json, os, pathlib, struct, subprocess
+
+          dist = pathlib.Path("dist")
+          oracles = json.loads((dist / "oracles.json").read_text())
+          kernels = list(oracles.keys())
+          shaders = ["mandelbrot", "raymarch_sdf", "voronoi_plasma", "julia_orbit"]
+          backends = ["linux-x64-egl-compute", "linux-x64-vulkan"]
+
+          def is_amd(dev: str) -> bool:
+              lo = dev.lower()
+              return any(tok in lo for tok in ("amd", "radeon", "radeonsi", "radv", "vega", "renoir"))
+
+          passed = 0
+          total = 0
+          for be in backends:
+              for k in kernels:
+                  binp = dist / "linux" / be / k
+                  os.chmod(binp, 0o755)
+                  r = subprocess.run([str(binp)], capture_output=True, check=True)
+                  nl = r.stdout.index(b"\n")
+                  dev = r.stdout[:nl].decode("utf-8", "replace").strip()
+                  payload = r.stdout[nl + 1 :]
+                  assert len(payload) == 1024, f"{be}/{k}: bad len {len(payload)} dev={dev!r}"
+                  words = list(struct.unpack("<256I", payload))
+                  exp = oracles[k]["words"]
+                  ok = words[128 : 128 + len(exp)] == exp
+                  assert ok, f"{be}/{k}: mismatch on {dev!r}"
+                  assert is_amd(dev), f"{be}/{k}: unexpected non-AMD device {dev!r}"
+                  print(f"PASS amd:{be} {k}: dev={dev!r} EXACT")
+                  passed += 1
+                  total += 1
+
+          for sh in shaders:
+              binp = dist / "linux" / "linux-x64-egl-shader" / sh
+              os.chmod(binp, 0o755)
+              r = subprocess.run([str(binp)], capture_output=True, check=True)
+              nl = r.stdout.index(b"\n")
+              dev = r.stdout[:nl].decode("utf-8", "replace").strip()
+              rgba = r.stdout[nl + 1 :]
+              assert len(rgba) == 262144, f"shader/{sh}: bad len {len(rgba)} dev={dev!r}"
+              assert is_amd(dev), f"shader/{sh}: unexpected non-AMD renderer {dev!r}"
+              print(f"PASS amd:egl-shader {sh}: dev={dev!r} 262144 B RGBA")
+              passed += 1
+              total += 1
+
+          print(f"AMD SCORECARD: {passed}/{total} PASS")
+          PY
+
+  gpu-windows-rtx4090:
+    name: NVIDIA RTX 4090 & Intel Iris Xe (desktop-windows-rtx4090)
+    needs: [build-and-emit]
+    if: github.repository_owner == 'Nyanziba' && github.actor == 'Nyanziba' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, windows, x64, nvidia-rtx4090]
+    steps:
+      - name: Download GPU binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: gpu-binaries
+          path: dist
+
+      - name: Run 30 Windows GPU compute binaries against CPU oracles
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $oracles = Get-Content -Raw "dist\oracles.json" | ConvertFrom-Json
+          $kernels = @($oracles.PSObject.Properties.Name)
+          $backends = @(
+            "windows-x64-cuda",
+            "windows-x64-d3d11",
+            "windows-x64-opencl-0",
+            "windows-x64-opencl-1",
+            "windows-x64-vulkan"
+          )
+          $passed = 0
+          $total = 0
+          foreach ($be in $backends) {
+            foreach ($k in $kernels) {
+              $exe = Join-Path "dist\windows\$be" "$k.exe"
+              $out = & $exe
+              $rc = $LASTEXITCODE
+              $total += 1
+              if ($rc -ne 0) {
+                throw "FAIL win:$be ${k}: exit code $rc"
+              }
+              $lines = @($out | Where-Object { $_ -ne $null -and $_.Trim().Length -gt 0 })
+              if ($lines.Count -lt 2) {
+                throw "FAIL win:$be ${k}: expected 2 stdout lines, got $($lines.Count)"
+              }
+              $dev = $lines[0].Trim()
+              $hx = $lines[1].Trim().ToLower()
+              if ($hx.Length -ne 2048) {
+                throw "FAIL win:$be ${k}: unexpected hex length $($hx.Length) dev='$dev'"
+              }
+              $expHex = $oracles.$k.hex.ToLower()
+              $actual = $hx.Substring(1024, $expHex.Length)
+              if ($actual -ne $expHex) {
+                throw "FAIL win:$be ${k}: MISMATCH dev='$dev'"
+              }
+              Write-Output "PASS win:$be ${k}: dev='$dev' EXACT"
+              $passed += 1
+            }
+          }
+          Write-Output "WINDOWS SCORECARD: $passed/$total PASS"
