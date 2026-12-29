@@ -6,6 +6,9 @@
 # host, and `is_shared` always answers "shared", so the branches that update an object in place
 # are never taken.
 #
+# Constructors with 0..4 fields use flat unboxed-arity variants (`Num`, `Ctor1`..`Ctor4`) so hot
+# paths (`List.cons`, `Option.some`, `Tree.node`, etc.) avoid temporary `List`/`Array` allocations.
+#
 # `Nat` is an Int64 for now: an operation whose result does not fit is a defect, not a wrong
 # value.
 
@@ -17,10 +20,17 @@ import Std.Dynamic.Number
 pub enum Obj {
   ## A `Nat`, a scalar (`UInt8`, `Bool`, ...) or a constructor without fields, by its index.
   Num(Int64)
-  ## A constructor with fields: its index among the constructors of its type, and its fields.
+  ## Flat fixed-arity constructors for 1..4 object fields (zero intermediate List/Array allocation).
+  Ctor1(Int, Obj)
+  Ctor2(Int, Obj, Obj)
+  Ctor3(Int, Obj, Obj, Obj)
+  Ctor4(Int, Obj, Obj, Obj, Obj)
+  ## General constructor with 5+ object fields.
   Ctor(Int, Array[Obj])
-  ## A function applied to fewer arguments than it takes: its arity, the function, and the
-  ## arguments given so far.
+  ## Fast exact-arity closures for 1-arg and 2-arg higher-order functions (e.g. sort comparators).
+  Pap1(fn(Obj) -> Obj)
+  Pap2(fn(Obj, Obj) -> Obj)
+  ## General partial application: its arity, the function, and the arguments given so far.
   Pap(Int, fn(List[Obj]) -> Obj, List[Obj])
   ## An argument that the compiler erased (a type or a proof).
   Erased
@@ -50,26 +60,131 @@ pub fn is_shared(_o: Obj) -> Obj {
   Num(1)
 }
 
+pub fn ctor1(t: Int, a: Obj) -> Obj {
+  Ctor1(t, a)
+}
+
+pub fn ctor2(t: Int, a: Obj, b: Obj) -> Obj {
+  Ctor2(t, a, b)
+}
+
+pub fn ctor3(t: Int, a: Obj, b: Obj, c: Obj) -> Obj {
+  Ctor3(t, a, b, c)
+}
+
+pub fn ctor4(t: Int, a: Obj, b: Obj, c: Obj, d: Obj) -> Obj {
+  Ctor4(t, a, b, c, d)
+}
+
 pub fn ctor(tag: Int, fields: List[Obj]) -> Obj {
-  if fields.is_empty() { Num(Int64.from_int(tag)) } else { Ctor(tag, Array.from_list(fields)) }
+  fields match {
+    []           -> Num(Int64.from_int(tag))
+    [a]          -> Ctor1(tag, a)
+    [a, b]       -> Ctor2(tag, a, b)
+    [a, b, c]    -> Ctor3(tag, a, b, c)
+    [a, b, c, d] -> Ctor4(tag, a, b, c, d)
+    _            -> Ctor(tag, Array.from_list(fields))
+  }
 }
 
 ## The constructor index of `o`, or the value of a scalar.
 pub fn tag(o: Obj) -> Int {
   o match {
-    Num(n)     -> Int64.to_int(n)
-    Ctor(t, _) -> t
-    _          -> panic("leanfran-emela: tag of a value that is not a constructor")
+    Num(n)               -> Int64.to_int(n)
+    Ctor1(t, _)          -> t
+    Ctor2(t, _, _)       -> t
+    Ctor3(t, _, _, _)    -> t
+    Ctor4(t, _, _, _, _) -> t
+    Ctor(t, _)           -> t
+    _                    -> panic("leanfran-emela: tag of a value that is not a constructor")
+  }
+}
+
+pub fn proj0(o: Obj) -> Obj {
+  o match {
+    Ctor1(_, a)          -> a
+    Ctor2(_, a, _)       -> a
+    Ctor3(_, a, _, _)    -> a
+    Ctor4(_, a, _, _, _) -> a
+    Ctor(_, fields) -> fields.get(0) match {
+      Some(x) -> x
+      None    -> panic("leanfran-emela: field 0 out of range")
+    }
+    _                    -> panic("leanfran-emela: field 0 of a value without fields")
+  }
+}
+
+pub fn proj1(o: Obj) -> Obj {
+  o match {
+    Ctor2(_, _, b)       -> b
+    Ctor3(_, _, b, _)    -> b
+    Ctor4(_, _, b, _, _) -> b
+    Ctor(_, fields) -> fields.get(1) match {
+      Some(x) -> x
+      None    -> panic("leanfran-emela: field 1 out of range")
+    }
+    _                    -> panic("leanfran-emela: field 1 of a value without fields")
+  }
+}
+
+pub fn proj2(o: Obj) -> Obj {
+  o match {
+    Ctor3(_, _, _, c)    -> c
+    Ctor4(_, _, _, c, _) -> c
+    Ctor(_, fields) -> fields.get(2) match {
+      Some(x) -> x
+      None    -> panic("leanfran-emela: field 2 out of range")
+    }
+    _                    -> panic("leanfran-emela: field 2 of a value without fields")
+  }
+}
+
+pub fn proj3(o: Obj) -> Obj {
+  o match {
+    Ctor4(_, _, _, _, d) -> d
+    Ctor(_, fields) -> fields.get(3) match {
+      Some(x) -> x
+      None    -> panic("leanfran-emela: field 3 out of range")
+    }
+    _                    -> panic("leanfran-emela: field 3 of a value without fields")
   }
 }
 
 pub fn proj(o: Obj, i: Int) -> Obj {
   o match {
+    Ctor1(_, a) -> if i == 0 { a } else { panic("leanfran-emela: field #{i} out of range") }
+    Ctor2(_, a, b) -> if i == 0 {
+      a
+    } else if i == 1 {
+      b
+    } else {
+      panic("leanfran-emela: field #{i} out of range")
+    }
+    Ctor3(_, a, b, c) -> if i == 0 {
+      a
+    } else if i == 1 {
+      b
+    } else if i == 2 {
+      c
+    } else {
+      panic("leanfran-emela: field #{i} out of range")
+    }
+    Ctor4(_, a, b, c, d) -> if i == 0 {
+      a
+    } else if i == 1 {
+      b
+    } else if i == 2 {
+      c
+    } else if i == 3 {
+      d
+    } else {
+      panic("leanfran-emela: field #{i} out of range")
+    }
     Ctor(_, fields) -> fields.get(i) match {
       Some(x) -> x
       None    -> panic("leanfran-emela: field #{i} out of range")
     }
-    _ -> panic("leanfran-emela: field #{i} of a value without fields")
+    _           -> panic("leanfran-emela: field #{i} of a value without fields")
   }
 }
 
@@ -81,16 +196,51 @@ pub fn arg(args: List[Obj], i: Int) -> Obj {
   }
 }
 
+pub fn pap1(f: fn(Obj) -> Obj fails {} uses {}) -> Obj {
+  Pap1(f)
+}
+
+pub fn pap2(f: fn(Obj, Obj) -> Obj fails {} uses {}) -> Obj {
+  Pap2(f)
+}
+
 pub fn pap(arity: Int, f: fn(List[Obj]) -> Obj fails {} uses {}, args: List[Obj]) -> Obj {
   Pap(arity, f, args)
+}
+
+pub fn apply1(f: Obj, a0: Obj) -> Obj {
+  f match {
+    Pap1(g) -> g(a0)
+    Pap2(g) -> Pap1(|a1| g(a0, a1))
+    _       -> apply(f, [a0])
+  }
+}
+
+pub fn apply2(f: Obj, a0: Obj, a1: Obj) -> Obj {
+  f match {
+    Pap2(g) -> g(a0, a1)
+    Pap1(g) -> apply1(g(a0), a1)
+    _       -> apply(f, [a0, a1])
+  }
 }
 
 ## Applies the closure `f` to `args`: too few arguments make a new closure, and extra ones are
 ## applied to the result.
 pub fn apply(f: Obj, args: List[Obj]) -> Obj {
   f match {
+    Pap1(g) -> args match {
+      []           -> f
+      [a0]         -> g(a0)
+      [a0, ..rest] -> apply(g(a0), rest)
+    }
+    Pap2(g) -> args match {
+      []               -> f
+      [a0]             -> Pap1(|a1| g(a0, a1))
+      [a0, a1]         -> g(a0, a1)
+      [a0, a1, ..rest] -> apply(g(a0, a1), rest)
+    }
     Pap(arity, g, given) -> {
-      all = given.append(args)
+      all = if given.is_empty() { args } else { given.append(args) }
       n = all.length()
       if n < arity {
         Pap(arity, g, all)
@@ -113,6 +263,63 @@ fn num(o: Obj) -> Int64 {
   }
 }
 
+pub fn unbox_nat(o: Obj) -> Int64 {
+  num(o)
+}
+
+fn overflow_i64() -> Int64 {
+  panic("leanfran-emela: Nat does not fit in Int64")
+}
+
+pub fn i_add(x: Int64, y: Int64) -> Int64 {
+  r = x + y
+  if r < 0 { overflow_i64() } else { r }
+}
+
+pub fn i_sub(x: Int64, y: Int64) -> Int64 {
+  if x < y { 0 } else { x - y }
+}
+
+pub fn i_mul(x: Int64, y: Int64) -> Int64 {
+  r = x * y
+  if x != 0 && (r < 0 || r / x != y) { overflow_i64() } else { r }
+}
+
+pub fn i_div(x: Int64, y: Int64) -> Int64 {
+  if y == 0 { 0 } else { x / y }
+}
+
+pub fn i_mod(x: Int64, y: Int64) -> Int64 {
+  if y == 0 { x } else { x % y }
+}
+
+pub fn i_shr(x: Int64, by: Int64) -> Int64 {
+  Int64.shift_right(x, Int64.to_int(Int64.min(by, 64)))
+}
+
+pub fn i_shl(x: Int64, by: Int) -> Int64 {
+  if x == 0 {
+    0
+  } else if by >= 63 {
+    overflow_i64()
+  } else {
+    r = Int64.shift_left(x, by)
+    if r < 0 || Int64.shift_right(r, by) != x { overflow_i64() } else { r }
+  }
+}
+
+pub fn i_shl_v(x: Int64, by: Int64) -> Int64 {
+  if x == 0 {
+    0
+  } else if by >= 63 {
+    overflow_i64()
+  } else {
+    s = Int64.to_int(by)
+    r = Int64.shift_left(x, s)
+    if r < 0 || Int64.shift_right(r, s) != x { overflow_i64() } else { r }
+  }
+}
+
 fn bool(b: Bool) -> Obj {
   if b { Num(1) } else { Num(0) }
 }
@@ -126,9 +333,19 @@ pub fn nat_add(a: Obj, b: Obj) -> Obj {
   if r < 0 { overflow() } else { Num(r) }
 }
 
+pub fn nat_add_i(a: Obj, y: Int64) -> Obj {
+  r = num(a) + y
+  if r < 0 { overflow() } else { Num(r) }
+}
+
 pub fn nat_sub(a: Obj, b: Obj) -> Obj {
   x = num(a)
   y = num(b)
+  if x < y { Num(0) } else { Num(x - y) }
+}
+
+pub fn nat_sub_i(a: Obj, y: Int64) -> Obj {
+  x = num(a)
   if x < y { Num(0) } else { Num(x - y) }
 }
 
@@ -139,14 +356,60 @@ pub fn nat_mul(a: Obj, b: Obj) -> Obj {
   if x != 0 && (r < 0 || r / x != y) { overflow() } else { Num(r) }
 }
 
+pub fn nat_mul_i(a: Obj, y: Int64) -> Obj {
+  x = num(a)
+  r = x * y
+  if x != 0 && (r < 0 || r / x != y) { overflow() } else { Num(r) }
+}
+
 pub fn nat_div(a: Obj, b: Obj) -> Obj {
   y = num(b)
+  if y == 0 { Num(0) } else { Num(num(a) / y) }
+}
+
+pub fn nat_div_i(a: Obj, y: Int64) -> Obj {
   if y == 0 { Num(0) } else { Num(num(a) / y) }
 }
 
 pub fn nat_mod(a: Obj, b: Obj) -> Obj {
   y = num(b)
   if y == 0 { a } else { Num(num(a) % y) }
+}
+
+pub fn nat_mod_i(a: Obj, y: Int64) -> Obj {
+  if y == 0 { a } else { Num(num(a) % y) }
+}
+
+pub fn nat_eq(a: Obj, b: Obj) -> Bool {
+  num(a) == num(b)
+}
+
+pub fn nat_lt(a: Obj, b: Obj) -> Bool {
+  num(a) < num(b)
+}
+
+pub fn nat_le(a: Obj, b: Obj) -> Bool {
+  num(a) <= num(b)
+}
+
+pub fn nat_eq_i(a: Obj, y: Int64) -> Bool {
+  num(a) == y
+}
+
+pub fn nat_lt_i(a: Obj, y: Int64) -> Bool {
+  num(a) < y
+}
+
+pub fn nat_le_i(a: Obj, y: Int64) -> Bool {
+  num(a) <= y
+}
+
+pub fn nat_gt_i(a: Obj, y: Int64) -> Bool {
+  num(a) > y
+}
+
+pub fn nat_ge_i(a: Obj, y: Int64) -> Bool {
+  num(a) >= y
 }
 
 pub fn nat_dec_eq(a: Obj, b: Obj) -> Obj {
@@ -165,6 +428,10 @@ pub fn nat_shift_right(a: Obj, b: Obj) -> Obj {
   Num(Int64.shift_right(num(a), Int64.to_int(Int64.min(num(b), 64))))
 }
 
+pub fn nat_shr_i(a: Obj, by: Int) -> Obj {
+  Num(Int64.shift_right(num(a), if by > 64 { 64 } else { by }))
+}
+
 pub fn nat_shift_left(a: Obj, b: Obj) -> Obj {
   x = num(a)
   by = num(b)
@@ -178,16 +445,40 @@ pub fn nat_shift_left(a: Obj, b: Obj) -> Obj {
   }
 }
 
+pub fn nat_shl_i(a: Obj, by: Int) -> Obj {
+  x = num(a)
+  if x == 0 {
+    a
+  } else if by >= 63 {
+    overflow()
+  } else {
+    r = Int64.shift_left(x, by)
+    if Int64.shift_right(r, by) != x { overflow() } else { Num(r) }
+  }
+}
+
 pub fn nat_land(a: Obj, b: Obj) -> Obj {
   Num(Int64.bit_and(num(a), num(b)))
+}
+
+pub fn nat_land_i(a: Obj, y: Int64) -> Obj {
+  Num(Int64.bit_and(num(a), y))
 }
 
 pub fn nat_lor(a: Obj, b: Obj) -> Obj {
   Num(Int64.bit_or(num(a), num(b)))
 }
 
+pub fn nat_lor_i(a: Obj, y: Int64) -> Obj {
+  Num(Int64.bit_or(num(a), y))
+}
+
 pub fn nat_xor(a: Obj, b: Obj) -> Obj {
   Num(Int64.bit_xor(num(a), num(b)))
+}
+
+pub fn nat_xor_i(a: Obj, y: Int64) -> Obj {
+  Num(Int64.bit_xor(num(a), y))
 }
 
 # Array
@@ -207,12 +498,12 @@ pub fn array_push(_t: Obj, a: Obj, x: Obj) -> Obj {
 
 pub fn array_to_list(_t: Obj, a: Obj) -> Obj {
   a match {
-    Arr(_, rev) -> rev.fold(from: ctor(0, []), f: |acc, x| ctor(1, [x, acc]))
+    Arr(_, rev) -> rev.fold(from: Num(0), f: |acc, x| Ctor2(1, x, acc))
     _           -> panic("leanfran-emela: an Array was expected")
   }
 }
 
-# Conversions for callers
+# Direct boundary conversions (zero `Std.Dynamic` overhead)
 
 pub fn of_nat(n: Int) -> Obj {
   if n < 0 {
@@ -223,31 +514,113 @@ pub fn of_nat(n: Int) -> Obj {
 }
 
 pub fn to_nat(o: Obj) -> Int {
-  Int64.to_int(num(o))
+  n = num(o)
+  if n > 2147483647 {
+    panic("leanfran-emela: a Nat result does not fit in Int: #{n}")
+  } else {
+    Int64.to_int(n)
+  }
 }
 
-## A Lean `List`: `nil` is constructor 0 and `cons` is constructor 1.
+pub fn of_bool(b: Bool) -> Obj {
+  if b { Num(1) } else { Num(0) }
+}
+
+pub fn to_bool(o: Obj) -> Bool {
+  tag(o) == 1
+}
+
+## A Lean `List`: `nil` is `Num(0)` and `cons` is `Ctor2(1, head, tail)`.
 pub fn of_list(xs: List[Obj]) -> Obj {
-  xs.reverse().fold(from: ctor(0, []), f: |acc, x| ctor(1, [x, acc]))
+  xs.reverse().fold(from: Num(0), f: |acc, x| Ctor2(1, x, acc))
 }
 
 pub fn to_list(o: Obj) -> List[Obj] {
-  fn onto(o: Obj, acc: List[Obj]) -> List[Obj] {
-    if tag(o) == 0 { acc.reverse() } else { onto(proj(o, 1), [proj(o, 0), ..acc]) }
+  loop onto(cur: o, acc: []) {
+    cur match {
+      Num(0)         -> acc.reverse()
+      Ctor2(1, h, t) -> onto(t, [h, ..acc])
+      Ctor(1, _)     -> onto(proj1(cur), [proj0(cur), ..acc])
+      _              -> panic("leanfran-emela: a List was expected")
+    }
   }
-  onto(o, [])
 }
 
-## A Lean `Option`: `none` is constructor 0 and `some` is constructor 1.
+## Specialized single-pass `List[Int]` <-> Lean `List Nat` conversion (zero closures).
+pub fn of_nat_list(xs: List[Int]) -> Obj {
+  loop rev_build(cur: xs.reverse(), acc: Num(0)) {
+    cur match {
+      [] -> acc
+      [x, ..rest] -> {
+        if x < 0 { panic("leanfran-emela: a Nat cannot be negative: #{x}") }
+        rev_build(rest, Ctor2(1, Num(Int64.from_int(x)), acc))
+      }
+    }
+  }
+}
+
+pub fn to_nat_list(o: Obj) -> List[Int] {
+  loop onto(cur: o, acc: []) {
+    cur match {
+      Num(0)         -> acc.reverse()
+      Ctor2(1, Num(n), t) -> {
+        if n > 2147483647 { panic("leanfran-emela: a Nat result does not fit in Int: #{n}") }
+        onto(t, [Int64.to_int(n), ..acc])
+      }
+      Ctor2(1, h, t) -> onto(t, [to_nat(h), ..acc])
+      Ctor(1, _)     -> onto(proj1(cur), [to_nat(proj0(cur)), ..acc])
+      _              -> panic("leanfran-emela: a List Nat was expected")
+    }
+  }
+}
+
+pub fn of_list_with[A](xs: List[A], f: fn(A) -> Obj) -> Obj {
+  loop rev_build(cur: xs.reverse(), acc: Num(0)) {
+    cur match {
+      []          -> acc
+      [x, ..rest] -> rev_build(rest, Ctor2(1, f(x), acc))
+    }
+  }
+}
+
+pub fn to_list_with[A](o: Obj, f: fn(Obj) -> A) -> List[A] {
+  loop onto(cur: o, acc: []) {
+    cur match {
+      Num(0)         -> acc.reverse()
+      Ctor2(1, h, t) -> onto(t, [f(h), ..acc])
+      Ctor(1, _)     -> onto(proj1(cur), [f(proj0(cur)), ..acc])
+      _              -> panic("leanfran-emela: a List was expected")
+    }
+  }
+}
+
+## A Lean `Option`: `none` is `Num(0)` and `some` is `Ctor1(1, val)`.
 pub fn to_option(o: Obj) -> Option[Obj] {
-  if tag(o) == 0 { None } else { Some(proj(o, 0)) }
+  o match {
+    Num(0)      -> None
+    Ctor1(1, x) -> Some(x)
+    Ctor(1, _)  -> Some(proj0(o))
+    _           -> panic("leanfran-emela: an Option was expected")
+  }
 }
 
-# Values of Emela types
-#
-# A generated public function takes and returns values of Emela types. They cross into `Obj`
-# through `Dynamic`: the Emela side by its `Encode` and `Decode`, and the Lean side by a `Desc` of
-# the Lean type, which the emitter writes from that type.
+pub fn of_option_with[A](opt: Option[A], f: fn(A) -> Obj) -> Obj {
+  opt match {
+    None    -> Num(0)
+    Some(x) -> Ctor1(1, f(x))
+  }
+}
+
+pub fn to_option_with[A](o: Obj, f: fn(Obj) -> A) -> Option[A] {
+  o match {
+    Num(0)      -> None
+    Ctor1(1, x) -> Some(f(x))
+    Ctor(1, _)  -> Some(f(proj0(o)))
+    _           -> panic("leanfran-emela: an Option was expected")
+  }
+}
+
+# Dynamic-based boundary API (retained for compatibility with custom callers)
 
 ## The Lean type of a value, as far as converting it from and to `Dynamic` needs.
 pub enum Desc {
@@ -273,7 +646,7 @@ pub fn to_dynamic(o: Obj, d: Desc) -> Dynamic {
     DNat       -> Dynamic.Number(Number.from_int64(num(o)))
     DBool      -> Dynamic.Bool(tag(o) == 1)
     DList(e)   -> Dynamic.Items(to_list(o).map(|x| to_dynamic(x, e)))
-    DOption(e) -> if tag(o) == 0 { Dynamic.Null } else { to_dynamic(proj(o, 0), e) }
+    DOption(e) -> if tag(o) == 0 { Dynamic.Null } else { to_dynamic(proj0(o), e) }
     DType(ctors) -> {
       c = ctor_by_index(ctors(), tag(o))
       if c.fields.is_empty() {
@@ -311,8 +684,8 @@ pub fn from_dynamic(v: Dynamic, d: Desc) -> Obj fails DecodeError {
       _                 -> fail DecodeError(expected: "items", actual: v, path: [])
     }
     DOption(e) -> v match {
-      Dynamic.Null -> ctor(0, [])
-      _            -> ctor(1, [from_dynamic(v, e)])
+      Dynamic.Null -> Num(0)
+      _            -> Ctor1(1, from_dynamic(v, e))
     }
     DType(ctors) -> {
       t = Dynamic.tag(v)
@@ -321,7 +694,7 @@ pub fn from_dynamic(v: Dynamic, d: Desc) -> Obj fails DecodeError {
         None    -> fail DecodeError(expected: "a constructor", actual: v, path: [])
       }
       if c.fields.is_empty() {
-        ctor(c.index, [])
+        Num(Int64.from_int(c.index))
       } else {
         contents = Dynamic.lookup(v, "value") match {
           Some(x) -> x
